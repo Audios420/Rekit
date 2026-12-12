@@ -136,9 +136,10 @@ impl Scan {
 
     /// For reconstructions, what comes back (the generic text talks about C).
     pub fn explain(&self) -> Option<&'static str> {
-        let main = self.frameworks.iter().find(|f| {
-            !matches!(f, Framework::Godot | Framework::Cocos | Framework::Kivy)
-        })?;
+        let main = self
+            .frameworks
+            .iter()
+            .find(|f| !matches!(f, Framework::Godot | Framework::Cocos | Framework::Kivy))?;
         Some(match main {
             Framework::ReactNative { hermes: true } => {
                 "The JavaScript was compiled to Hermes bytecode. Decompiled, the app's logic, strings and property \

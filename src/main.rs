@@ -1741,7 +1741,13 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
     let py_tools = python::Tools::find(args.str("--pycdc"));
     let java_tools = java::Tools::find(args.str("--java-decompiler"));
     let android_tools = matches!(det.kind, Kind::Android(_))
-        .then(|| android::Tools::find(args.str("--jadx"), args.str("--apktool"), args.str("--hermes")))
+        .then(|| {
+            android::Tools::find(
+                args.str("--jadx"),
+                args.str("--apktool"),
+                args.str("--hermes"),
+            )
+        })
         .unwrap_or_default();
 
     // What each path needs, and whether it's here.
@@ -1768,14 +1774,30 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
                 ("Java", android_tools.java.is_some()),
                 ("jadx", android_tools.jadx.is_some()),
             ];
-            if matches!(scan.container, android::Container::Apk | android::Container::Bundle) {
+            if matches!(
+                scan.container,
+                android::Container::Apk | android::Container::Bundle
+            ) {
                 v.push(("apktool (optional)", android_tools.apktool.is_some()));
             }
-            if scan.frameworks.iter().any(|f| matches!(f, Framework::UnityMono | Framework::Xamarin)) {
-                v.push(("ilspycmd", decompile::find_ilspy(args.str("--ilspy")).is_ok()));
+            if scan
+                .frameworks
+                .iter()
+                .any(|f| matches!(f, Framework::UnityMono | Framework::Xamarin))
+            {
+                v.push((
+                    "ilspycmd",
+                    decompile::find_ilspy(args.str("--ilspy")).is_ok(),
+                ));
             }
-            if scan.frameworks.contains(&Framework::ReactNative { hermes: true }) {
-                v.push(("hermes-dec (hbc-decompiler)", android_tools.hermes.is_some()));
+            if scan
+                .frameworks
+                .contains(&Framework::ReactNative { hermes: true })
+            {
+                v.push((
+                    "hermes-dec (hbc-decompiler)",
+                    android_tools.hermes.is_some(),
+                ));
             }
             if !scan.app_libs.is_empty() && scan.abis.iter().any(|a| a.starts_with("x86")) {
                 v.push((
@@ -2033,7 +2055,11 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
             );
             let mut o = r.outcome;
             layout = r.layout;
-            let under = if scan.frameworks.contains(&android::Framework::UnityMono) { "unity" } else { "dotnet" };
+            let under = if scan.frameworks.contains(&android::Framework::UnityMono) {
+                "unity"
+            } else {
+                "dotnet"
+            };
             for (name, asm) in &r.dotnet {
                 let res = (|| -> Result<(Json, Vec<String>), String> {
                     let adata = std::fs::read(asm).map_err(|e| e.to_string())?;
@@ -2058,7 +2084,11 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
                     }
                     Err(e) => o.items.push(recover::Item {
                         name: format!("{name}.dll"),
-                        file: asm.strip_prefix(&out_dir).unwrap_or(asm).to_string_lossy().replace('\\', "/"),
+                        file: asm
+                            .strip_prefix(&out_dir)
+                            .unwrap_or(asm)
+                            .to_string_lossy()
+                            .replace('\\', "/"),
                         status: recover::Status::Extracted,
                         note: format!("not decompiled: {e}"),
                     }),
@@ -2076,7 +2106,9 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
                     let bin = binary::parse(&bytes).map_err(|e| e.to_string())?;
                     let sub = lib.with_file_name(format!(
                         "{}-c",
-                        lib.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+                        lib.file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default()
                     ));
                     std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
                     let mut a = args.clone();
@@ -2084,7 +2116,11 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
                     eprintln!("{name}: decompiling native code...");
                     export_into(&a.file, &bin, &bytes, &a, &sub, None)
                 })();
-                let file = lib.strip_prefix(&out_dir).unwrap_or(lib).to_string_lossy().replace('\\', "/");
+                let file = lib
+                    .strip_prefix(&out_dir)
+                    .unwrap_or(lib)
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 match res {
                     Ok((j, _)) => {
                         let n = j.get("functions").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -2092,7 +2128,9 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
                             name: name.clone(),
                             file: format!("{}-c", file.trim_end_matches(".so")),
                             status: recover::Status::Ok,
-                            note: format!("{n} functions as C (a reconstruction; see its BUILD_REPORT.md)"),
+                            note: format!(
+                                "{n} functions as C (a reconstruction; see its BUILD_REPORT.md)"
+                            ),
                         });
                         exports.push(j);
                     }
@@ -2150,11 +2188,7 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
         out!("{}", j.build().pretty());
     } else {
         out!("{}: {}", args.file, det.what);
-        out!(
-            "How close: {} ({})",
-            det.fidelity.key(),
-            det.explain()
-        );
+        out!("How close: {} ({})", det.fidelity.key(), det.explain());
         for l in &lines {
             out!("{l}");
         }

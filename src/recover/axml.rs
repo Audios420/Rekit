@@ -391,92 +391,6 @@ pub fn decode(d: &[u8]) -> Result<(String, Manifest), String> {
     Ok((xml, m))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A minimal compiled manifest, built the way aapt2 lays it out.
-    pub fn sample() -> Vec<u8> {
-        let strings = [
-            "versionCode",
-            "versionName",
-            "name",
-            "android",
-            "http://schemas.android.com/apk/res/android",
-            "",
-            "package",
-            "manifest",
-            "com.example.game",
-            "1.2",
-            "application",
-            "activity",
-            ".Main",
-            "intent-filter",
-            "action",
-            "android.intent.action.MAIN",
-            "category",
-            "android.intent.category.LAUNCHER",
-            "uses-sdk",
-            "minSdkVersion",
-        ];
-        crate::recover::axml::build(&strings, &[0x0101_021b, 0x0101_021c, 0x0101_0003], |b| {
-            b.ns(3, 4);
-            b.start(
-                7,
-                &[
-                    (4, 0, None, 0x10, 12),
-                    (4, 1, Some(9), 0x03, 9),
-                    (NONE, 6, Some(8), 0x03, 8),
-                ],
-            );
-            b.start(18, &[(4, 19, None, 0x10, 21)]);
-            b.end(18);
-            b.start(10, &[]);
-            b.start(11, &[(4, 2, Some(12), 0x03, 12)]);
-            b.start(13, &[]);
-            b.start(14, &[(4, 2, Some(15), 0x03, 15)]);
-            b.end(14);
-            b.start(16, &[(4, 2, Some(17), 0x03, 17)]);
-            b.end(16);
-            b.end(13);
-            b.end(11);
-            b.end(10);
-            b.end(7);
-        })
-    }
-
-    #[test]
-    fn decodes_a_manifest() {
-        let (xml, m) = decode(&sample()).unwrap();
-        assert_eq!(m.package.as_deref(), Some("com.example.game"));
-        assert_eq!(m.version_name.as_deref(), Some("1.2"));
-        assert_eq!(m.version_code.as_deref(), Some("12"));
-        assert_eq!(m.min_sdk.as_deref(), Some("21"));
-        assert_eq!(m.launcher.as_deref(), Some("com.example.game.Main"));
-        assert!(
-            xml.contains("xmlns:android=\"http://schemas.android.com/apk/res/android\""),
-            "{xml}"
-        );
-        assert!(xml.contains("android:versionName=\"1.2\""), "{xml}");
-        assert!(xml.contains("</manifest>"), "{xml}");
-    }
-
-    #[test]
-    fn damaged_never_panics() {
-        let s = sample();
-        for cut in 0..s.len() {
-            let _ = decode(&s[..cut]);
-        }
-        let mut x = s.clone();
-        for i in 8..x.len() {
-            let old = x[i];
-            x[i] = 0xff;
-            let _ = decode(&x);
-            x[i] = old;
-        }
-    }
-}
-
 /// Builds binary XML (for tests here and in tests/recover.rs).
 #[doc(hidden)]
 pub struct Builder {
@@ -573,4 +487,90 @@ pub fn build(strings: &[&str], res_ids: &[u32], f: impl FnOnce(&mut Builder)) ->
     out.extend(map);
     out.extend(b.body);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A minimal compiled manifest, built the way aapt2 lays it out.
+    pub fn sample() -> Vec<u8> {
+        let strings = [
+            "versionCode",
+            "versionName",
+            "name",
+            "android",
+            "http://schemas.android.com/apk/res/android",
+            "",
+            "package",
+            "manifest",
+            "com.example.game",
+            "1.2",
+            "application",
+            "activity",
+            ".Main",
+            "intent-filter",
+            "action",
+            "android.intent.action.MAIN",
+            "category",
+            "android.intent.category.LAUNCHER",
+            "uses-sdk",
+            "minSdkVersion",
+        ];
+        crate::recover::axml::build(&strings, &[0x0101_021b, 0x0101_021c, 0x0101_0003], |b| {
+            b.ns(3, 4);
+            b.start(
+                7,
+                &[
+                    (4, 0, None, 0x10, 12),
+                    (4, 1, Some(9), 0x03, 9),
+                    (NONE, 6, Some(8), 0x03, 8),
+                ],
+            );
+            b.start(18, &[(4, 19, None, 0x10, 21)]);
+            b.end(18);
+            b.start(10, &[]);
+            b.start(11, &[(4, 2, Some(12), 0x03, 12)]);
+            b.start(13, &[]);
+            b.start(14, &[(4, 2, Some(15), 0x03, 15)]);
+            b.end(14);
+            b.start(16, &[(4, 2, Some(17), 0x03, 17)]);
+            b.end(16);
+            b.end(13);
+            b.end(11);
+            b.end(10);
+            b.end(7);
+        })
+    }
+
+    #[test]
+    fn decodes_a_manifest() {
+        let (xml, m) = decode(&sample()).unwrap();
+        assert_eq!(m.package.as_deref(), Some("com.example.game"));
+        assert_eq!(m.version_name.as_deref(), Some("1.2"));
+        assert_eq!(m.version_code.as_deref(), Some("12"));
+        assert_eq!(m.min_sdk.as_deref(), Some("21"));
+        assert_eq!(m.launcher.as_deref(), Some("com.example.game.Main"));
+        assert!(
+            xml.contains("xmlns:android=\"http://schemas.android.com/apk/res/android\""),
+            "{xml}"
+        );
+        assert!(xml.contains("android:versionName=\"1.2\""), "{xml}");
+        assert!(xml.contains("</manifest>"), "{xml}");
+    }
+
+    #[test]
+    fn damaged_never_panics() {
+        let s = sample();
+        for cut in 0..s.len() {
+            let _ = decode(&s[..cut]);
+        }
+        let mut x = s.clone();
+        for i in 8..x.len() {
+            let old = x[i];
+            x[i] = 0xff;
+            let _ = decode(&x);
+            x[i] = old;
+        }
+    }
 }
