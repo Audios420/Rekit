@@ -170,6 +170,54 @@ fn zip_contents(z: &Zip) -> Option<(Kind, String)> {
     None
 }
 
+/// What to tell people about a zip that isn't a jar or scripts: usually a
+/// zipped-up program (phones and downloads zip everything).
+fn zip_without_code(data: &[u8]) -> String {
+    let Ok(z) = Zip::open(data) else {
+        return "zip archive rekit can't read".into();
+    };
+    // By name, or for files with no extension (Linux and macOS programs) by
+    // looking inside the first few, within a small budget.
+    let mut budget: u64 = 256 << 20;
+    let progs: Vec<&str> = z
+        .entries
+        .iter()
+        .filter(|e| {
+            let n = e.name.to_lowercase();
+            let base = n.rsplit(['/', '\\']).next().unwrap_or(&n);
+            if [".exe", ".dll", ".so", ".dylib", ".elf"]
+                .iter()
+                .any(|x| n.ends_with(x))
+            {
+                return true;
+            }
+            if e.is_dir() || base.contains('.') || e.size < 64 || e.size > budget {
+                return false;
+            }
+            budget -= e.size;
+            z.read(e, e.size as usize)
+                .is_ok_and(|b| binary::parse(&b).is_ok())
+        })
+        .map(|e| e.name.rsplit(['/', '\\']).next().unwrap_or(&e.name))
+        .collect();
+    if progs.is_empty() {
+        return "zip archive with no code rekit recognizes".into();
+    }
+    let shown = progs.iter().take(5).copied().collect::<Vec<_>>().join(", ");
+    let more = progs.len().saturating_sub(5);
+    format!(
+        "zip archive with {} program{} inside ({shown}{}). Recover works on one program: \
+         unzip it and open the one you want, or drop the zip into Automatic, which unpacks it",
+        progs.len(),
+        if progs.len() == 1 { "" } else { "s" },
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+    )
+}
+
 /// Python version from a .pyc magic number, as (major, minor).
 pub fn pyc_version(magic: u16) -> Option<(u32, u32)> {
     const TABLE: &[(u16, u16, u32, u32)] = &[
@@ -289,12 +337,7 @@ pub fn detect(path: &Path, data: &[u8]) -> Detected {
                 "scripts",
                 Fidelity::Original,
             ),
-            _ => d(
-                Kind::Unknown,
-                "zip archive with no code rekit recognizes".into(),
-                "",
-                Fidelity::None,
-            ),
+            _ => d(Kind::Unknown, zip_without_code(data), "", Fidelity::None),
         };
     }
     let bin: Binary = match binary::parse(data) {

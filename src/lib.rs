@@ -13,6 +13,7 @@
 //! - [`json`]: dependency-free JSON writer and parser
 //! - [`project`]: your renames and comments, saved beside the binary
 //! - [`recover`]: drop in a program, get its source back (picks the right path per file type)
+//! - [`unpack`]: take the programs out of a .zip (Automatic accepts zips)
 //! - [`zip`], [`inflate`], [`marshal`]: readers for zips, zlib and Python marshal data
 
 pub mod analysis;
@@ -33,6 +34,7 @@ pub mod reader;
 pub mod recover;
 pub mod serve;
 pub mod strings;
+pub mod unpack;
 pub mod zip;
 
 /// Classic hexdump lines: offset, 16 hex bytes, ASCII column.

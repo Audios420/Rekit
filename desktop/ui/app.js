@@ -1165,6 +1165,29 @@ function addAutoFiles(paths) {
   A.dir = null;
   renderAuto();
 }
+// A .zip in the list is unpacked into the run folder (`rekit unzip`, which only
+// takes out programs and refuses unsafe names and zip bombs), and the programs
+// it held join the list right after it.
+const isZip = (p) => /\.zip$/i.test(p);
+async function expandZips() {
+  for (let i = 0; i < A.files.length; i++) {
+    const f = A.files[i];
+    if (!isZip(f.path) || A.stop) continue;
+    f.status = 'running'; f.detail = 'Unzipping…'; renderAuto();
+    try {
+      const j = await runJson(['unzip', f.path, '--out', A.dir + sep + stemOf(f.path) + '-unzipped'], `Automatic: unzip ${baseName(f.path)}`);
+      const progs = (j.programs || []).map((p) => ({ path: p.path, status: 'queued', detail: '', lines: [] }));
+      f.status = progs.length ? 'done' : 'failed';
+      f.detail = 'zip: ' + j.summary;
+      f.lines = [`- **Unzipped:** ${j.summary}`];
+      A.files.splice(i + 1, 0, ...progs);
+      i += progs.length;
+    } catch (e) {
+      f.status = 'failed'; f.detail = 'unzip: ' + e.message; f.lines = [`- **unzip** failed: ${e.message}`];
+    }
+    renderAuto();
+  }
+}
 async function runAuto() {
   // The web version runs Automatic on the server, so it finishes even if this tab is closed (server/web/web.js).
   if (window.rekitWebAuto) return window.rekitWebAuto();
@@ -1175,7 +1198,9 @@ async function runAuto() {
   try { A.dir = await invoke('new_run_dir', { stamp }); } catch (e) { toast(esc(String(e))); A.running = false; renderAuto(); return; }
   A.files.forEach((f) => { f.status = 'queued'; f.detail = ''; f.lines = []; });
   renderAuto();
+  await expandZips();
   for (const f of A.files) {
+    if (f.status !== 'queued') continue;
     if (A.stop) { f.status = 'stopped'; continue; }
     f.status = 'running'; renderAuto();
     const facts = [];

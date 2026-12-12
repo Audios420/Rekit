@@ -52,6 +52,11 @@ COMMANDS:
                built-in decompiler). Writes RECOVERY.md saying how close it is.
                Default folder: FILE-source next to FILE. --detect only says what FILE is.
 
+    unzip      Take the programs (PE, ELF, Mach-O) out of a .zip, safely:
+               rekit unzip FILE.zip [--out DIR] [--json]
+               Default folder: FILE-unzipped next to FILE. Other files are listed,
+               not written. Automatic does this for every .zip you give it.
+
     export     Source code you can build and test, written to a folder:
                rekit export FILE --out DIR [--no-build] [--no-structs]
                .NET: a C# project (.csproj) from ILSpy; `dotnet build` compiles it.
@@ -354,6 +359,8 @@ fn main() -> ExitCode {
         cmd_batch(&args)
     } else if args.command == "recover" {
         cmd_recover(&args)
+    } else if args.command == "unzip" {
+        cmd_unzip(&args)
     } else {
         run(&args)
     };
@@ -1709,6 +1716,82 @@ fn kind_key(k: &rekit::recover::Kind) -> &'static str {
         Kind::Native => "native",
         Kind::Unknown => "unknown",
     }
+}
+
+fn cmd_unzip(args: &Args) -> Result<(), String> {
+    let meta = std::fs::metadata(&args.file).map_err(|e| format!("{}: {e}", args.file))?;
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!("file is larger than {} GiB", MAX_FILE_BYTES >> 30));
+    }
+    let data = std::fs::read(&args.file).map_err(|e| format!("{}: {e}", args.file))?;
+    let out = match args.str("--out") {
+        Some(o) => std::path::PathBuf::from(o),
+        None => {
+            let p = std::path::Path::new(&args.file);
+            let stem = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "zip".into());
+            p.with_file_name(format!("{stem}-unzipped"))
+        }
+    };
+    let u = rekit::unpack::unzip_programs(&data, &out)?;
+    if args.has("--json") {
+        let programs: Vec<Json> = u
+            .programs
+            .iter()
+            .map(|p| {
+                Json::obj()
+                    .field("name", p.name.as_str())
+                    .field("path", p.path.to_string_lossy().as_ref())
+                    .build()
+            })
+            .collect();
+        let skipped: Vec<Json> = u
+            .skipped
+            .iter()
+            .map(|(n, why)| {
+                Json::obj()
+                    .field("name", n.as_str())
+                    .field("reason", why.as_str())
+                    .build()
+            })
+            .collect();
+        let others: Vec<Json> = u
+            .others
+            .iter()
+            .take(200)
+            .map(|n| Json::from(n.as_str()))
+            .collect();
+        out!(
+            "{}",
+            Json::obj()
+                .field("ok", true)
+                .field(
+                    "out",
+                    std::path::absolute(&out)
+                        .unwrap_or(out.clone())
+                        .to_string_lossy()
+                        .as_ref()
+                )
+                .field("entries", u.entries as u64)
+                .field("programs", Json::Arr(programs))
+                .field("others", Json::Arr(others))
+                .field("skipped", Json::Arr(skipped))
+                .field("summary", u.summary())
+                .build()
+                .pretty()
+        );
+    } else {
+        out!("{}: {}", args.file, u.summary());
+        for p in &u.programs {
+            out!("  {}", p.path.display());
+        }
+        for (n, why) in &u.skipped {
+            out!("  skipped {n}: {why}");
+        }
+    }
+    Ok(())
 }
 
 fn cmd_recover(args: &Args) -> Result<(), String> {
