@@ -213,6 +213,58 @@ fn find_tools(ghidra: Option<String>) -> Tools {
     }
 }
 
+/// The GitHub repo ("owner/name") whose Releases the window checks for a newer
+/// version. Baked in at build time (see build.rs); None turns update checks off.
+fn update_repo() -> Option<&'static str> {
+    let r = option_env!("REKIT_UPDATE_REPO")?.trim();
+    let ok = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    match r.split_once('/') {
+        Some((owner, name)) if ok(owner) && ok(name) && !name.contains('/') => Some(r),
+        _ => None,
+    }
+}
+
+#[derive(Serialize)]
+struct AppInfo {
+    version: &'static str,
+    update_repo: Option<&'static str>,
+}
+
+/// This window's version and where it looks for updates.
+#[tauri::command]
+fn app_info() -> AppInfo {
+    AppInfo { version: env!("CARGO_PKG_VERSION"), update_repo: update_repo() }
+}
+
+/// Is `url` a page of this app's own GitHub Releases, in plain characters?
+fn is_release_page(url: &str, repo: &str) -> bool {
+    let prefix = format!("https://github.com/{repo}/releases");
+    let rest = match url.strip_prefix(&prefix) {
+        Some(r) => r,
+        None => return false,
+    };
+    (rest.is_empty() || rest.starts_with('/'))
+        && rest.chars().all(|c| c.is_ascii_alphanumeric() || "/-_.~%+".contains(c))
+}
+
+/// Open the release page in the default browser. Only pages under this app's
+/// own github.com/<repo>/releases are allowed; rekit never downloads or installs.
+#[tauri::command]
+fn open_release(url: String) -> Result<(), String> {
+    let repo = update_repo().ok_or("this build has no update repo")?;
+    if !is_release_page(&url, repo) {
+        return Err("only this app's GitHub Releases page can be opened".into());
+    }
+    let mut c = if cfg!(windows) {
+        Command::new("explorer")
+    } else if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else {
+        Command::new("xdg-open")
+    };
+    c.arg(&url).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -225,8 +277,29 @@ fn main() {
             ai::ai_explain,
             ai::ai_key_status,
             ai::ai_set_key,
-            ai::ai_clear_key
+            ai::ai_clear_key,
+            app_info,
+            open_release
         ])
         .run(tauri::generate_context!())
         .expect("rekit's window could not start");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_release_page;
+
+    #[test]
+    fn release_pages_only() {
+        let r = "me/rekit";
+        assert!(is_release_page("https://github.com/me/rekit/releases", r));
+        assert!(is_release_page("https://github.com/me/rekit/releases/tag/v0.10.0", r));
+        assert!(is_release_page("https://github.com/me/rekit/releases/latest", r));
+        assert!(!is_release_page("https://github.com/me/rekit/releasesX", r));
+        assert!(!is_release_page("https://github.com/me/other/releases", r));
+        assert!(!is_release_page("http://github.com/me/rekit/releases", r));
+        assert!(!is_release_page("https://github.com/me/rekit/releases/tag/v1\" & calc", r));
+        assert!(!is_release_page("https://github.com/me/rekit/releases/x?y=1", r));
+        assert!(!is_release_page("https://github.com.evil.io/me/rekit/releases", r));
+    }
 }

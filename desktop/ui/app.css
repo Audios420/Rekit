@@ -205,3 +205,22 @@ input, textarea { font: inherit; color: var(--text); }
 .ex-pick .why { color: var(--muted); font-size: 12px; }
 .ex-pick .was { color: var(--amber); font-size: 12px; }
 .ex-list { display: flex; flex-direction: column; gap: 8px; }
+/* updates: a bar under the menu when a newer release is out (notify only) */
+.update-bar { display: flex; align-items: center; gap: 12px; padding: 7px 14px; background: var(--blue-bg); border-bottom: 1px solid var(--blue-line); color: var(--text-hi); }
+.update-bar .muted { color: #9cc9ff; }
+.check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13px; }
+.check input { accent-color: var(--blue); width: 15px; height: 15px; margin: 0; }
+.updates-row { align-items: center; }
+.updates-row > .check { flex: 3; justify-content: flex-start; }
+.updates-row .check input { flex: none; width: 15px; padding: 0; }
+.release-notes { white-space: pre-wrap; max-height: 50vh; overflow: auto; font-size: 13px; color: var(--text-2); background: var(--bg-code); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; width: 100%; }
+
+/* getting-started tour: a spotlight on one part of the window and a card beside it */
+.tour { position: fixed; inset: 0; z-index: 70; }
+.tour-hole { position: fixed; border-radius: 10px; border: 2px solid var(--blue); box-shadow: 0 0 0 9999px rgba(3,5,8,.72); pointer-events: none; transition: left .18s, top .18s, width .18s, height .18s; }
+.tour-hole.none { border-color: transparent; }
+.tour-card { position: fixed; width: 340px; max-width: calc(100vw - 24px); background: var(--panel); border: 1px solid var(--blue-line); border-radius: 12px; padding: 14px 16px 12px; box-shadow: 0 16px 40px rgba(0,0,0,.6); }
+.tour-card h2 { margin: 4px 0 6px; font-size: 16px; font-weight: 600; color: var(--text-hi); }
+.tour-card p { margin: 0 0 12px; color: var(--text-2); }
+.tour-foot { display: flex; align-items: center; gap: 8px; }
+@media (prefers-reduced-motion: reduce) { .tour-hole { transition: none; } }
