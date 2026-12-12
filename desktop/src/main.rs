@@ -27,6 +27,81 @@ const ALLOWED: &[&str] = &[
     "callgraph", "cfg", "hexdump", "decompile", "rename", "comment", "notes", "export", "recover",
 ];
 
+/// Options the window may pass, and whether each takes a value. Anything
+/// else (--dir, --rules, --pycdc, --java-decompiler, --force...) is refused, so
+/// a script in the page can't make rekit run another program or overwrite a
+/// folder. `--ghidra`, `--ilspy` and `--with` values are checked too.
+const ALLOWED_FLAGS: &[(&str, bool)] = &[
+    ("--json", false),
+    ("--min", true),
+    ("--encoding", true),
+    ("--section", true),
+    ("--grep", true),
+    ("--offset", true),
+    ("--addr", true),
+    ("--len", true),
+    ("--at", true),
+    ("--count", true),
+    ("--until-ret", false),
+    ("--limit", true),
+    ("--to", true),
+    ("--sort", true),
+    ("--dot", false),
+    ("--no-prologue", false),
+    ("--no-analysis", false),
+    ("--no-structs", false),
+    ("--no-build", false),
+    ("--all", false),
+    ("--fresh", false),
+    ("--detect", false),
+    ("--timeout", true),
+    ("--out", true),
+    ("--with", true),
+    ("--ghidra", true),
+    ("--ilspy", true),
+];
+
+/// Check a command line from the page before running it.
+fn check_args(args: &[String]) -> Result<(), String> {
+    let first = args.first().ok_or("no command given")?;
+    if !ALLOWED.contains(&first.as_str()) {
+        return Err(format!("'{first}' is not a command the window may run"));
+    }
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        if a == "--" {
+            break; // the rest are FILE / text
+        }
+        if !a.starts_with("--") {
+            continue;
+        }
+        let Some(&(_, takes)) = ALLOWED_FLAGS.iter().find(|(f, _)| f == a) else {
+            return Err(format!("option {a} is not one the window may pass"));
+        };
+        if !takes {
+            continue;
+        }
+        let v = it.next().ok_or_else(|| format!("{a} needs a value"))?;
+        match a.as_str() {
+            "--ghidra" if !ghidra_ok(Path::new(v)) => {
+                return Err(format!("{v} is not a Ghidra folder"));
+            }
+            "--ilspy" => {
+                let p = Path::new(v);
+                let name = p.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+                if !p.is_file() || !name.eq_ignore_ascii_case("ilspycmd") {
+                    return Err(format!("{v} is not ilspycmd"));
+                }
+            }
+            "--with" if !matches!(v.as_str(), "ghidra" | "ilspy" | "builtin") => {
+                return Err(format!("--with {v} is not a decompiler the window knows"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 struct Output {
     ok: bool,
@@ -80,10 +155,7 @@ fn quiet(cmd: &mut Command) {
 /// Run `rekit <args>`; off the UI thread, so the window stays responsive.
 #[tauri::command]
 async fn rekit(args: Vec<String>) -> Result<Output, String> {
-    let first = args.first().ok_or("no command given")?;
-    if !ALLOWED.contains(&first.as_str()) {
-        return Err(format!("'{first}' is not a command the window may run"));
-    }
+    check_args(&args)?;
     let exe = rekit_exe();
     let shown = exe.display().to_string();
     let out = tauri::async_runtime::spawn_blocking(move || {
@@ -149,10 +221,7 @@ fn kill_tree(pid: u32) {
 /// told to report progress (REKIT_PROGRESS=1). `rekit_cancel` stops it.
 #[tauri::command]
 async fn rekit_stream(app: tauri::AppHandle, id: u64, args: Vec<String>) -> Result<Output, String> {
-    let first = args.first().ok_or("no command given")?;
-    if !ALLOWED.contains(&first.as_str()) {
-        return Err(format!("'{first}' is not a command the window may run"));
-    }
+    check_args(&args)?;
     let exe = rekit_exe();
     let shown = exe.display().to_string();
     let mut c = Command::new(&exe);
@@ -257,6 +326,10 @@ fn write_report(path: String, text: String) -> Result<(), String> {
         .canonicalize()
         .map_err(|e| e.to_string())?;
     if !parent.starts_with(&root) || p.extension().and_then(|e| e.to_str()) != Some("md") {
+        return Err("reports go in the runs folder, as .md".into());
+    }
+    // The parent was checked; a link named x.md could still point elsewhere.
+    if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("reports go in the runs folder, as .md".into());
     }
     std::fs::write(p, text).map_err(|e| e.to_string())
@@ -442,5 +515,28 @@ mod tests {
         assert!(!is_release_page("https://github.com/me/rekit/releases/tag/v1\" & calc", r));
         assert!(!is_release_page("https://github.com/me/rekit/releases/x?y=1", r));
         assert!(!is_release_page("https://github.com.evil.io/me/rekit/releases", r));
+    }
+}
+
+#[cfg(test)]
+mod window_args_tests {
+    use super::check_args;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn window_command_lines_are_checked() {
+        assert!(check_args(&v(&["functions", "a.exe", "--json", "--limit", "50"])).is_ok());
+        assert!(check_args(&v(&["comment", "a.exe", "0x1", "--", "--dir"])).is_ok());
+        assert!(check_args(&v(&["batch", "run"])).is_err());
+        assert!(check_args(&v(&["recover", "a.exe", "--pycdc", "/tmp/evil"])).is_err());
+        assert!(check_args(&v(&["export", "a.exe", "--force"])).is_err());
+        assert!(check_args(&v(&["decompile", "a.exe", "--ghidra", "/nonexistent"])).is_err());
+        assert!(check_args(&v(&["decompile", "a.exe", "--ilspy", "/bin/sh"])).is_err());
+        assert!(check_args(&v(&["decompile", "a.exe", "--with", "evil"])).is_err());
+        assert!(check_args(&v(&["decompile", "a.exe", "--with", "builtin"])).is_ok());
+        assert!(check_args(&v(&["info", "a.exe", "--limit"])).is_err());
     }
 }

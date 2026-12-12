@@ -1,0 +1,66 @@
+# Linux checks for the rekit CLI/library: formatting, clippy with warnings as
+# errors, the full test suite (including the Linux-only export and decompile
+# tests that need gcc/clang and shell-script fakes), and a few minutes of
+# cargo-fuzz on the parsers.
+name: linux
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-cargo-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --all-features
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-fuzz
+            fuzz/target
+          key: linux-fuzz-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'fuzz/Cargo.toml') }}
+      - name: Install cargo-fuzz
+        run: command -v cargo-fuzz || cargo install cargo-fuzz --locked
+      - name: Seed corpus
+        run: |
+          mkdir -p fuzz/corpus/parse fuzz/corpus/json
+          cp /bin/true /bin/ls fuzz/corpus/parse/
+          echo '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"a":[1,2.5,"x",true,null]}}' > fuzz/corpus/json/seed
+      - name: Fuzz the parsers (4 min)
+        working-directory: fuzz
+        run: cargo +nightly fuzz run parse corpus/parse -- -max_total_time=240 -timeout=10 -rss_limit_mb=2048
+      - name: Fuzz the JSON parser (1 min)
+        working-directory: fuzz
+        run: cargo +nightly fuzz run json corpus/json -- -max_total_time=60
+      - name: Keep crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/

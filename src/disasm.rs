@@ -77,7 +77,7 @@ pub fn string_at(bin: &Binary, data: &[u8], addr: u64) -> Option<String> {
         return Some(ascii.into_iter().map(esc).collect());
     }
     let mut s = String::new();
-    for pair in bytes.chunks_exact(2).take(200) {
+    for pair in bytes.as_chunks::<2>().0.iter().take(200) {
         match (pair[0], pair[1]) {
             (0, 0) => break,
             (c, 0) if printable(c) => s.push_str(&esc(c)),

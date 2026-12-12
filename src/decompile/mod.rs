@@ -512,8 +512,7 @@ pub fn run_ilspy(
     mode: IlspyMode,
     timeout: Duration,
 ) -> Result<String, String> {
-    let work = std::env::temp_dir().join(format!("rekit-ilspy-{}", std::process::id()));
-    fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let work = crate::proc::private_temp_dir("rekit-ilspy").map_err(|e| e.to_string())?;
     let log = work.join("ilspy.log");
     let _ = fs::remove_file(&log);
     let mut cmd = Command::new(ilspy);
@@ -673,7 +672,7 @@ mod tests {
         t.echo();
         assert_eq!(t.pos, fs::metadata(&log).unwrap().len());
         assert_eq!(t.partial, b"INFO tw");
-        write!(f, "o\n").unwrap();
+        writeln!(f, "o").unwrap();
         t.echo();
         assert!(t.partial.is_empty());
         fs::remove_file(&log).ok();
