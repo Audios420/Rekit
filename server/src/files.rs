@@ -132,6 +132,11 @@ pub fn new_run_dir(app: &App, stamp: &str) -> Result<String, String> {
     Ok(dir.display().to_string())
 }
 
+/// A new folder for a server-side Automatic run: <data>/runs/<stamp>-<random>.
+pub fn new_run_dir_auto(app: &App) -> Result<String, String> {
+    Ok(new_dir(&app.cfg.data.join("runs"))?.display().to_string())
+}
+
 /// A new folder for an export or a recover the page asked to put somewhere ("Choose folder").
 pub fn new_out_dir(app: &App) -> Result<String, String> {
     Ok(new_dir(&app.cfg.data.join("out"))?.display().to_string())

@@ -19,7 +19,9 @@ mod ai_core;
 mod auth;
 mod files;
 mod keys;
+mod jobs;
 mod run;
+mod storage;
 mod updates;
 
 use axum::body::Body;
@@ -51,8 +53,10 @@ pub struct Config {
 pub struct App {
     pub cfg: Config,
     pub sessions: auth::Sessions,
-    pub runs: run::Runs,
-    pub jobs: tokio::sync::Semaphore,
+    /// Long runs and Automatic runs (jobs.rs).
+    pub tasks: jobs::Jobs,
+    /// How many rekit runs at once (REKIT_MAX_JOBS).
+    pub jobs: Arc<tokio::sync::Semaphore>,
     pub index: String,
 }
 
@@ -91,6 +95,7 @@ const STATIC: &[(&str, &str, &str)] = &[
     ("onboard.js", "text/javascript; charset=utf-8", include_str!("../../desktop/ui/onboard.js")),
     ("web.js", "text/javascript; charset=utf-8", include_str!("../web/web.js")),
     ("web.css", "text/css; charset=utf-8", include_str!("../web/web.css")),
+    ("web-panels.js", "text/javascript; charset=utf-8", include_str!("../web/web-panels.js")),
     ("login.js", "text/javascript; charset=utf-8", include_str!("../web/login.js")),
 ];
 const LOGIN: &str = include_str!("../web/login.html");
@@ -98,12 +103,12 @@ const LOGIN: &str = include_str!("../web/login.html");
 /// The window's page with the web shim loaded first, so window.__TAURI__ exists when app.js runs.
 pub fn web_index() -> String {
     let marker = "<script src=\"graph.js\"></script>";
-    assert!(UI_INDEX.contains(marker), "desktop/ui/index.html no longer loads graph.js");
-    UI_INDEX.replacen(
-        marker,
-        &format!("<link rel=\"stylesheet\" href=\"web.css\">\n<script src=\"web.js\"></script>\n{marker}"),
-        1,
-    )
+    let last = "<script src=\"onboard.js\"></script>";
+    assert!(UI_INDEX.contains(marker) && UI_INDEX.contains(last), "desktop/ui/index.html no longer loads graph.js and onboard.js");
+    UI_INDEX
+        .replacen(marker, &format!("<link rel=\"stylesheet\" href=\"web.css\">\n<script src=\"web.js\"></script>\n{marker}"), 1)
+        // After the window's scripts: it uses their helpers.
+        .replacen(last, &format!("{last}\n<script src=\"web-panels.js\"></script>"), 1)
 }
 
 /// Headers every response gets: no framing, no sniffing, scripts only from here.
@@ -165,16 +170,44 @@ async fn invoke(
     match cmd.as_str() {
         "rekit" => {
             let a: Vec<String> = serde_json::from_value(field("args")).map_err(|_| "args must be a list of strings")?;
+            if a.first().is_some_and(|c| jobs::LONG.contains(&c.as_str())) {
+                // A job: if this request goes away, it keeps running (see the Runs list).
+                let cell = jobs::start_command(&app, a)?;
+                return ok(json!(jobs::wait(&cell).await));
+            }
             ok(json!(run::run_once(&app, a).await?))
         }
         "rekit_stream" => {
             let a: Vec<String> = serde_json::from_value(field("args")).map_err(|_| "args must be a list of strings")?;
             let id = field("id").as_u64().ok_or("no run id")?;
-            Ok(run::run_stream(app.clone(), user.session.clone(), id, a).await?)
+            Ok(jobs::stream(&app, &user.session, id, a)?)
         }
         "rekit_cancel" => {
             let id = field("id").as_u64().ok_or("no run id")?;
-            ok(json!(app.runs.cancel(&user.session, id)))
+            ok(json!(app.tasks.cancel_client(&user.session, id)))
+        }
+        "jobs_list" => ok(json!(app.tasks.list())),
+        "job_log" => {
+            let cell = app.tasks.get(field("id").as_u64().ok_or("no job id")?).ok_or("That run is no longer kept.")?;
+            ok(jobs::log(&cell, field("from").as_u64().unwrap_or(0)))
+        }
+        "job_follow" => {
+            let cell = app.tasks.get(field("id").as_u64().ok_or("no job id")?).ok_or("That run is no longer kept.")?;
+            Ok(jobs::follow(cell, field("from").as_u64().unwrap_or(0)))
+        }
+        "job_cancel" => ok(json!(app.tasks.cancel(field("id").as_u64().ok_or("no job id")?))),
+        "auto_start" => {
+            let req: jobs::AutoRequest = serde_json::from_value(args.clone()).map_err(|e| format!("bad Automatic request: {e}"))?;
+            let cell = jobs::start_automatic(&app, req)?;
+            ok(jobs::log(&cell, 0))
+        }
+        "files_list" => {
+            let a = app.clone();
+            ok(json!(tokio::task::spawn_blocking(move || storage::list(&a)).await.map_err(|e| e.to_string())?))
+        }
+        "files_delete" => {
+            storage::delete(&app, &text("path").unwrap_or_default())?;
+            ok(Value::Null)
         }
         "new_run_dir" => ok(json!(files::new_run_dir(&app, &text("stamp").unwrap_or_default())?)),
         "new_out_dir" => ok(json!(files::new_out_dir(&app)?)),
@@ -254,6 +287,7 @@ Settings (environment variables):
   REKIT_BIN             the rekit program (default: next to rekit-web, else on PATH)
   REKIT_MAX_UPLOAD_MB   biggest upload (default 2048)
   REKIT_MAX_JOBS        rekit runs at the same time; the rest wait (default 3)
+  REKIT_KEEP_DAYS       delete uploads and results untouched this many days (default 30, 0 = never)
   REKIT_TRUST_PROXY=1   behind a reverse proxy: read the visitor's address from X-Forwarded-For
   REKIT_INSECURE_COOKIE=1  allow sign-in over plain http (testing only)
   REKIT_NO_AUTH=1       no password; only allowed on a 127.0.0.1 address
@@ -358,11 +392,13 @@ async fn main() {
     if cfg.password.is_none() {
         println!("  NO PASSWORD (REKIT_NO_AUTH=1): only this computer can reach it.");
     }
+    let data = cfg.data.clone();
+    let sessions = auth::Sessions::load(&data, cfg.password.as_deref());
     let app = Arc::new(App {
         cfg,
-        sessions: auth::Sessions::default(),
-        runs: run::Runs::default(),
-        jobs: tokio::sync::Semaphore::new(jobs),
+        sessions,
+        tasks: jobs::Jobs::load(&data),
+        jobs: Arc::new(tokio::sync::Semaphore::new(jobs)),
         index: web_index(),
     });
     let listener = match tokio::net::TcpListener::bind(bind).await {
@@ -372,6 +408,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    storage::start_cleaner(app.clone());
     let runs = app.clone();
     let server = axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async {
@@ -388,7 +425,7 @@ async fn main() {
         eprintln!("error: {e}");
     }
     // Stopping the server stops any rekit runs still going.
-    runs.runs.kill_all();
+    runs.tasks.kill_all();
 }
 
 #[cfg(test)]

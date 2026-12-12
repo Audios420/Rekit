@@ -15,6 +15,7 @@ services:
       REKIT_PASSWORD: ${REKIT_PASSWORD:?put REKIT_PASSWORD in .env}
       REKIT_MAX_UPLOAD_MB: ${REKIT_MAX_UPLOAD_MB:-2048}
       REKIT_MAX_JOBS: ${REKIT_MAX_JOBS:-2}
+      REKIT_KEEP_DAYS: ${REKIT_KEEP_DAYS:-30}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       # Updates (update.sh, run by systemd on the server): the site reads the status
       # and can only drop a "check"/"update" request in the inbox. It never touches Docker.

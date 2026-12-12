@@ -1166,6 +1166,8 @@ function addAutoFiles(paths) {
   renderAuto();
 }
 async function runAuto() {
+  // The web version runs Automatic on the server, so it finishes even if this tab is closed (server/web/web.js).
+  if (window.rekitWebAuto) return window.rekitWebAuto();
   if (A.running) { A.stop = true; if (A.job != null) cancelJob(A.job); renderAuto(); return; }
   A.running = true; A.stop = false;
   const d = new Date(), pad = (n) => String(n).padStart(2, '0');

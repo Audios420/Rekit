@@ -206,6 +206,9 @@
     if (paths && paths.length) dropEvent('drop', at, paths);
   });
 
+  // For web-panels.js.
+  window.rekitWeb = { call, h, download };
+
   window.__TAURI__ = {
     core: { invoke },
     event: {
@@ -259,7 +262,7 @@
     else if (s.state === 'up-to-date') text.innerHTML = `<span class="ok">Up to date:</span> ${cur}${s.current_subject ? `, “${h(s.current_subject)}”` : ''}.`;
     else text.innerHTML = `You have ${cur}. Press Check now to look for a newer one.`;
     note.textContent = `${s.auto ? 'Rekit updates itself every night (around 3:30 server time) when there\'s a newer version.' : 'Nightly automatic updates are off (REKIT_AUTO_UPDATE=0).'}`
-      + ' An update rebuilds Rekit while it keeps working, then restarts it; you\'ll sign in again afterwards.'
+      + ' An update rebuilds Rekit while it keeps working, then restarts it. You stay signed in; a run still going at that moment is stopped and shows as interrupted in Runs.'
       + (s.checked_at ? ` Last checked ${ago(s.checked_at)}.` : '');
   }
 
