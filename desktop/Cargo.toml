@@ -17,6 +17,9 @@ tauri = { version = "2", features = ["custom-protocol"] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Explain (src/ai.rs): HTTPS to the Anthropic API, and the API key in the OS credential store.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }
 
 [profile.release]
 opt-level = "s"

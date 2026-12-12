@@ -18,7 +18,7 @@ const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem('rekit.' + k)) ?? d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem('rekit.' + k, JSON.stringify(v)); } catch { /* private mode */ } },
 };
-let settings = store.get('settings', { ghidra: '', ilspy: '', engine: '' });
+let settings = { aiModel: 'claude-opus-5-5', aiEffort: 'medium', ...store.get('settings', { ghidra: '', ilspy: '', engine: '' }) };
 const toolArgs = () => [...(settings.ghidra ? ['--ghidra', settings.ghidra] : []), ...(settings.ilspy ? ['--ilspy', settings.ilspy] : [])];
 // Which decompiler for native code: '' = rekit decides (Ghidra if installed, else built-in).
 const nativeArgs = () => [...toolArgs(), ...(settings.engine ? ['--with', settings.engine] : [])];
@@ -244,6 +244,7 @@ async function select(addr) {
   const el = document.querySelector(`.fn[data-fn="${f.addr}"]`);
   if (el) el.scrollIntoView({ block: 'nearest' });
   fillInspector(f);
+  updateExplainButton();
   renderView();
   loadRelations(f);
 }
@@ -316,13 +317,7 @@ async function saveNames() {
     changed = true;
   }
   if (!changed) return;
-  const [fns, nts] = await Promise.all([runJson(['functions', S.file, '--limit', '1000000'], 'Updating').catch(() => null), runJson(['notes', S.file]).catch(() => null)]);
-  if (fns) { S.functions = fns; indexFunctions(); }
-  if (nts) S.notes = nts;
-  S.cache.clear();
-  updateNotesStatus();
-  renderSide();
-  select(f.addr);
+  await refreshNotes(f.addr);
   toast('Saved. Every view, decompile and export now uses it.');
 }
 
@@ -475,6 +470,152 @@ function wireCode() {
   $('#view').querySelectorAll('[data-act]').forEach((b) => { b.onclick = () => act(b.dataset.act); });
 }
 
+// ------------------------------------------------------------ explain (AI)
+// Sends what the window shows for the selected function to Claude (src/ai.rs,
+// with the key from Settings) and offers its name and comments to apply.
+const X = { busy: false, sel: null, result: null };
+
+function updateExplainButton() {
+  const b = $('#ai-explain');
+  b.disabled = X.busy || !S.sel || S.dotnet;
+  $('#ai-hint').textContent = S.dotnet ? 'Explain works on native functions; .NET keeps its original names.'
+    : 'Suggests a name and comments. Nothing changes until you apply them.';
+}
+
+async function gatherContext(f) {
+  const [dec, lines, refs, cg] = await Promise.all([
+    cached('c:' + f.addr, () => runJson(['decompile', S.file, '--at', f.addr, ...nativeArgs()], 'Decompiling')),
+    cached('asm:' + f.addr, () => runJson(['disasm', S.file, '--at', f.addr, '--until-ret', '--count', '20000'], 'Disassembling')),
+    runJson(['xrefs', S.file, '--to', f.addr, '--limit', '200'], 'Finding callers').catch(() => []),
+    runJson(['callgraph', S.file, '--at', f.addr], 'Finding calls').catch(() => []),
+  ]);
+  const item = Array.isArray(dec) ? dec[0] : null;
+  const asm = Array.isArray(lines) ? lines.map((l) => `${l.addr}  ${l.text}${l.comment ? '  ; ' + l.comment : ''}${l.note ? '  // ' + l.note : ''}`) : [];
+  if (!asm.length && !item?.code) throw new Error('rekit could not disassemble or decompile this function, so there is nothing to explain.');
+  const node = cg[0] || {};
+  return {
+    file: S.file, format: S.info?.format || '', arch: S.info?.arch || '', build_hints: S.info?.notes || [],
+    name: f.name, addr: f.addr, size: f.size || 0, c: item?.code || '', asm,
+    callers: [...new Set(refs.filter((r) => /call/i.test(r.kind)).map((r) => r.function || r.from))],
+    callees: [...(node.calls || []), ...(node.imports || [])],
+    comment: (S.notes.comments || {})[f.addr] || '',
+  };
+}
+
+async function explain() {
+  const f = S.functions.find((x) => x.addr === S.sel);
+  if (!f || X.busy) return;
+  let key;
+  try { key = await invoke('ai_key_status'); } catch { key = { source: 'none' }; }
+  if (key.source === 'none') {
+    toast('Explain needs your Anthropic API key first.', { label: 'Open Settings', run: () => act('settings') });
+    return;
+  }
+  X.busy = true; X.sel = f.addr; X.result = null;
+  updateExplainButton();
+  $('#ex-title').textContent = `Explain ${f.name}`;
+  $('#ex-conf').hidden = true;
+  $('#ex-body').innerHTML = loading(`Asking ${modelLabel(settings.aiModel)}… this usually takes 10 to 60 seconds.`);
+  $('#ex-foot').textContent = '';
+  $('#ex-apply').disabled = true;
+  $('#explain').hidden = false;
+  const t0 = performance.now();
+  busy(+1, 'Asking Claude');
+  try {
+    const context = await gatherContext(f);
+    const r = await invoke('ai_explain', { context, options: { model: settings.aiModel, effort: settings.aiEffort } });
+    const secs = ((performance.now() - t0) / 1000).toFixed(0);
+    log(['explain', f.name], true, `ok, ${secs} s, ${r.input_tokens + r.output_tokens} tokens`);
+    if (X.sel !== f.addr) return;
+    X.result = r;
+    renderExplain(f, r, secs);
+  } catch (e) {
+    const msg = String(e?.message || e);
+    log(['explain', f.name], false, msg);
+    $('#ex-body').innerHTML = placeholder('Explain didn’t work', `<p>${esc(msg)}</p>${/Settings/.test(msg) ? '<p><button class="primary" data-act="settings">Open Settings</button></p>' : ''}`);
+  } finally {
+    X.busy = false;
+    busy(-1);
+    updateExplainButton();
+  }
+}
+
+const modelLabel = (m) => ({ 'claude-opus-5-5': 'Claude Opus 5.5', 'claude-sonnet-5-5': 'Claude Sonnet 5.5', 'claude-haiku-5-5': 'Claude Haiku 5.5', 'claude-fable-5-2': 'Claude Fable 5.2' }[m] || m || 'Claude');
+// rekit's own rule for names (project::valid_name), checked here so a bad suggestion is unticked.
+const validName = (n) => n.length <= 200 && /^[A-Za-z_][A-Za-z0-9_.$@:<>~]*$/.test(n) && !/^sub_/.test(n);
+
+function renderExplain(f, r, secs) {
+  const oldComment = (S.notes.comments || {})[f.addr] || '';
+  const nameNew = r.name && r.name !== f.name;
+  const lineOf = (a) => (S.cache.get('asm:' + f.addr) || Promise.resolve([]));
+  $('#ex-conf').textContent = `${r.confidence || '?'} confidence`;
+  $('#ex-conf').hidden = !r.confidence;
+  const picks = [];
+  if (nameNew) {
+    picks.push(`<label class="ex-pick"><input type="checkbox" data-pick="name" ${validName(r.name) ? 'checked' : ''}><span class="what"><b>Rename</b><input class="mono" id="ex-name" value="${esc(r.name)}" spellcheck="false"><span class="why">${esc(r.name_reason)}${validName(r.name) ? '' : ' (not a name rekit accepts: edit it first)'}</span></span></label>`);
+  }
+  if (r.function_comment) {
+    picks.push(`<label class="ex-pick"><input type="checkbox" data-pick="fcomment" ${oldComment ? '' : 'checked'}><span class="what"><b>Function comment</b><textarea id="ex-fcomment" rows="2">${esc(r.function_comment)}</textarea>${oldComment ? `<span class="was">Replaces your comment: “${esc(oldComment)}”</span>` : ''}</span></label>`);
+  }
+  (r.comments || []).forEach((c, i) => {
+    const had = (S.notes.comments || {})[c.address];
+    picks.push(`<label class="ex-pick"><input type="checkbox" data-pick="line" data-i="${i}" ${had ? '' : 'checked'}><span class="what"><span class="mono small muted" data-line="${esc(c.address)}">${esc(c.address)}</span><input data-line-text="${i}" value="${esc(c.text)}">${had ? `<span class="was">Replaces: “${esc(had)}”</span>` : ''}</span></label>`);
+  });
+  $('#ex-body').innerHTML = `<p class="ex-summary">${esc(r.summary)}</p>`
+    + (picks.length ? `<h2 class="label">SUGGESTIONS</h2><div class="ex-list">${picks.join('')}</div>` : '<p class="muted">No name or comment suggestions for this one.</p>');
+  // Show each commented instruction next to its address.
+  lineOf().then((lines) => {
+    if (!Array.isArray(lines)) return;
+    $$('[data-line]').forEach((el) => {
+      const l = lines.find((x) => toNum(x.addr) === toNum(el.dataset.line));
+      if (l) el.textContent = `${el.dataset.line}  ${l.text}`;
+    });
+  });
+  $('#ex-foot').textContent = `${modelLabel(r.model)} · ${secs} s · ${r.input_tokens.toLocaleString()} in / ${r.output_tokens.toLocaleString()} out tokens`;
+  const sync = () => { $('#ex-apply').disabled = !$$('[data-pick]').some((c) => c.checked); };
+  $$('[data-pick]').forEach((c) => { c.onchange = sync; });
+  sync();
+}
+
+async function applyExplain() {
+  const f = S.functions.find((x) => x.addr === X.sel);
+  if (!f || !X.result) return;
+  const picked = (k) => $$(`[data-pick="${k}"]`).filter((c) => c.checked);
+  const steps = [];
+  if (picked('name').length) {
+    const n = $('#ex-name').value.trim();
+    if (!validName(n)) { toast(`“${esc(n)}” isn't a name rekit accepts: letters, digits and _, not starting with a digit or sub_.`); return; }
+    if (n !== f.name) steps.push(['rename', S.file, f.addr, n]);
+  }
+  if (picked('fcomment').length) steps.push(['comment', S.file, f.addr, $('#ex-fcomment').value.trim()]);
+  for (const c of picked('line')) {
+    const i = +c.dataset.i;
+    const text = $(`[data-line-text="${i}"]`).value.trim();
+    if (text) steps.push(['comment', S.file, X.result.comments[i].address, text]);
+  }
+  $('#ex-apply').disabled = true;
+  let done = 0;
+  for (const args of steps) {
+    const r = await run(args, args[0] === 'rename' ? 'Renaming' : 'Saving comment');
+    if (!r.ok) { toast(`${done ? `Applied ${done}, then: ` : ''}${esc(errorOf(r))}`); break; }
+    done++;
+  }
+  $('#explain').hidden = true;
+  await refreshNotes(f.addr);
+  if (done === steps.length) toast(`Applied ${done} change${done === 1 ? '' : 's'}. Every view, decompile and export now uses them.`);
+}
+
+// After a rename or comment: reload names and comments, redraw.
+async function refreshNotes(addr) {
+  const [fns, nts] = await Promise.all([runJson(['functions', S.file, '--limit', '1000000'], 'Updating').catch(() => null), runJson(['notes', S.file]).catch(() => null)]);
+  if (fns) { S.functions = fns; indexFunctions(); }
+  if (nts) S.notes = nts;
+  S.cache.clear();
+  updateNotesStatus();
+  renderSide();
+  select(addr);
+}
+
 // ------------------------------------------------------------ go to
 function goTo(q) {
   q = q.trim();
@@ -600,8 +741,21 @@ function openSettings() {
   $('#set-ilspy').value = settings.ilspy || '';
   $('#set-engine').value = settings.engine || '';
   $('#set-found').textContent = tools ? `Using rekit at ${tools.rekit}. ${tools.engine ? 'Built-in decompiler ready.' : 'Built-in decompiler not found.'} ${tools.ghidra ? 'Ghidra found at ' + tools.ghidra + '.' : 'Ghidra not installed (optional).'} ${tools.ilspy ? 'ilspycmd at ' + tools.ilspy + '.' : ''}` : '';
+  $('#set-ai-model').value = settings.aiModel;
+  $('#set-ai-effort').value = settings.aiEffort;
+  $('#set-key').value = '';
+  showKeyStatus();
   $('#settings').hidden = false;
   $('#set-ghidra').focus();
+}
+
+async function showKeyStatus() {
+  let k = { source: 'none' };
+  try { k = await invoke('ai_key_status'); } catch { /* no credential store */ }
+  $('#set-key-status').textContent = k.source === 'saved' ? `A key ending in …${k.hint} is saved.`
+    : k.source === 'environment' ? `Using the key in ANTHROPIC_API_KEY (ending in …${k.hint}). Save one here to use it instead.`
+    : 'No key saved yet.';
+  $('#set-key-clear').disabled = k.source !== 'saved';
 }
 
 // ------------------------------------------------------------ actions, menus, keys
@@ -612,8 +766,9 @@ async function act(a) {
   else if (a === 'export') exportSource();
   else if (a.startsWith('view:')) { S.view = a.slice(5); renderView(); }
   else if (a === 'reload') { if (S.file) openFile(S.file); }
-  else if (a === 'settings') openSettings();
+  else if (a === 'settings') { $('#explain').hidden = true; openSettings(); }
   else if (a === 'settings-close') $('#settings').hidden = true;
+  else if (a === 'explain-close') $('#explain').hidden = true;
   else if (a === 'automatic') { $('#auto').hidden = false; renderAuto(); }
   else if (a === 'auto-close') { if (!A.running) $('#auto').hidden = true; else toast('Stop the run first, or let it finish.'); }
   else if (a === 'about') toast(`rekit ${esc($('#version').textContent)}: a small reverse-engineering toolkit for your own programs. MIT licensed.`);
@@ -646,11 +801,25 @@ function wire() {
   $('#in-name').addEventListener('keydown', (e) => { if (e.key === 'Enter') saveNames(); });
   $('#auto-drop').onclick = async () => { const p = await browse(true); if (p) addAutoFiles(Array.isArray(p) ? p : [p]); };
   $('#auto-run').onclick = runAuto;
+  $('#ai-explain').onclick = explain;
+  $('#ex-apply').onclick = applyExplain;
+  $('#set-key-save').onclick = async () => {
+    try { await invoke('ai_set_key', { key: $('#set-key').value }); $('#set-key').value = ''; toast('API key saved in the credential store.'); } catch (e) { toast(esc(String(e))); }
+    showKeyStatus();
+  };
+  $('#set-key-clear').onclick = async () => {
+    try { await invoke('ai_clear_key'); toast('API key removed.'); } catch (e) { toast(esc(String(e))); }
+    showKeyStatus();
+  };
   $('#auto-open').onclick = () => A.dir && invoke('open_folder', { path: A.dir });
   $('#set-ghidra-browse').onclick = async () => { if (!T) return; const d = await T.dialog.open({ directory: true, title: 'Ghidra folder (the one holding support\\analyzeHeadless.bat)' }); if (d) $('#set-ghidra').value = d; };
   $('#set-ilspy-browse').onclick = async () => { if (!T) return; const p = await T.dialog.open({ title: 'ilspycmd.exe' }); if (p) $('#set-ilspy').value = p; };
   $('#set-save').onclick = async () => {
-    settings = { ghidra: $('#set-ghidra').value.trim(), ilspy: $('#set-ilspy').value.trim(), engine: $('#set-engine').value };
+    if ($('#set-key').value.trim()) {
+      try { await invoke('ai_set_key', { key: $('#set-key').value }); $('#set-key').value = ''; } catch (e) { toast(esc(String(e))); return; }
+    }
+    settings = { ghidra: $('#set-ghidra').value.trim(), ilspy: $('#set-ilspy').value.trim(), engine: $('#set-engine').value,
+      aiModel: $('#set-ai-model').value, aiEffort: $('#set-ai-effort').value };
     store.set('settings', settings);
     $('#settings').hidden = true;
     S.cache.clear();
@@ -663,7 +832,7 @@ function wire() {
     const typing = /INPUT|TEXTAREA/.test(document.activeElement?.tagName);
     if (e.ctrlKey && e.key.toLowerCase() === 'o') { e.preventDefault(); act('open'); }
     else if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#goto').focus(); $('#goto').select(); }
-    else if (e.key === 'Escape') { closeMenus(); if (!$('#settings').hidden) $('#settings').hidden = true; else if (!$('#auto').hidden) act('auto-close'); }
+    else if (e.key === 'Escape') { closeMenus(); if (!$('#explain').hidden) $('#explain').hidden = true; else if (!$('#settings').hidden) $('#settings').hidden = true; else if (!$('#auto').hidden) act('auto-close'); }
     else if (!typing && S.file && ['1', '2', '3', '4'].includes(e.key)) { S.view = ['c', 'asm', 'cfg', 'hex'][+e.key - 1]; renderView(); }
   });
 
@@ -683,6 +852,7 @@ function wire() {
 }
 
 wire();
+updateExplainButton();
 show('start');
 renderRecent();
 renderTabs();

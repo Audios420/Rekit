@@ -79,6 +79,13 @@
 - [x] x86/x64 SLEIGH specs compiled with Ghidra's SLEIGH compiler; Apache 2.0 notices shipped
 - [ ] Next: prototypes for common Windows/libc imports; ARM specs; jump-table hints from rekit's own analysis
 
+## v0.10: Explain with Claude (in progress)
+- [x] Explain button in the window's inspector: summary, suggested name, function comment, instruction comments
+- [x] Tick, edit and apply suggestions through `rename` / `comment`; replaced comments are shown first and left unticked
+- [x] Settings › AI: API key in the OS credential store (or `ANTHROPIC_API_KEY`), model and effort
+- [x] Structured JSON answers, refusal fallback, plain-English errors (bad key, rate limit, busy, offline)
+- [ ] Next: explain a whole call chain; MCP prompt "explain this function" for AI clients
+
 ## Later
 - [ ] Code-sign the Windows build (removes the SmartScreen warning)
 - [ ] Mach-O parsing (headers, segments, symbols, dyld imports)

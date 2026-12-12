@@ -179,3 +179,18 @@ input, textarea { font: inherit; color: var(--text); }
 .toast .act { margin-left: 10px; }
 
 @media (max-width: 1100px) { .inspector { flex-basis: 260px; } .nav { flex-basis: 230px; } }
+
+/* Explain (AI) */
+.ai-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; color: #9cc9ff; border-color: var(--blue-line); background: var(--blue-bg); }
+.ai-btn:hover:not(:disabled) { border-color: var(--blue); color: var(--text-hi); }
+.ai-btn:disabled { color: var(--dim); background: #141a21; border-color: var(--line-2); cursor: default; }
+.set-sec { margin-top: 8px; padding-top: 14px; border-top: 1px solid var(--line); }
+.dialog.explain { max-width: 720px; }
+.ex-summary { margin: 0; color: var(--text); white-space: pre-wrap; line-height: 1.55; }
+.ex-pick { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-code); }
+.ex-pick input[type=checkbox] { margin-top: 3px; accent-color: var(--blue); }
+.ex-pick .what { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
+.ex-pick .what input, .ex-pick .what textarea { width: 100%; background: var(--field); border: 1px solid var(--line-2); border-radius: 6px; padding: 5px 8px; outline: none; }
+.ex-pick .why { color: var(--muted); font-size: 12px; }
+.ex-pick .was { color: var(--amber); font-size: 12px; }
+.ex-list { display: flex; flex-direction: column; gap: 8px; }
