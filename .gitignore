@@ -6,3 +6,6 @@
 /engine/target
 /server/target
 /server/.env
+/server/updates/
+/server/docker-compose.override.yml
+/server/Caddyfile.local

@@ -95,11 +95,24 @@ When it finishes, open **https://rekit.yourdomain.com** and sign in with
 your password. The padlock in the address bar means HTTPS is working; Caddy
 got the certificate by itself and renews it.
 
+## Updates
+
+Rekit keeps itself up to date. Every night it checks GitHub, and when there's a newer
+version it builds it while the site keeps working, then restarts (you'll sign in again).
+If the new version doesn't build or start, it stays on the one it had. In the site, the
+**Settings › Updates** section shows which version you have, and **Check now** /
+**Update now** do it right away.
+
+This is set up by `deploy.sh` (see [README-FOR-AI-AGENT.md](README-FOR-AI-AGENT.md));
+it runs `update.sh` from a systemd timer on the server, outside the website, so the
+website never gets control of Docker. If you followed the manual steps below instead, run
+`sudo ./deploy.sh --domain your.domain` once to turn updates on.
+
 ## Everyday things
 
 | To... | Type (in `Rekit/server`) |
 | --- | --- |
-| update to the newest rekit | `git pull && docker compose up -d --build` |
+| update to the newest rekit now | `sudo ./update.sh --apply` (or Update now in Settings) |
 | see what it's doing | `docker compose logs -f rekit` |
 | stop it | `docker compose down` |
 | start it again | `docker compose up -d` |

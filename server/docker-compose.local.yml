@@ -1,0 +1,6 @@
+# Used by deploy.sh --no-caddy: rekit-web on 127.0.0.1:8080 only, for a server
+# that already has a web server (nginx, Apache, a hosting panel) doing HTTPS.
+services:
+  rekit:
+    ports:
+      - "127.0.0.1:8080:8080"

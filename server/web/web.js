@@ -219,6 +219,113 @@
     webview: { getCurrentWebview: () => ({ onDragDropEvent(cb) { dropHandlers.push(cb); return Promise.resolve(() => {}); } }) },
   };
 
+
+  // ---------------------------------------------------------- updates (Settings)
+  // update.sh on the server does the updating; the site only shows its status
+  // and asks it to check or update.
+  let upd = null;
+  let updTimer = null;
+  let restarting = false;
+  const ago = (iso) => {
+    const t = Date.parse(iso);
+    if (!t) return '';
+    const m = Math.round((Date.now() - t) / 60000);
+    return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`;
+  };
+  const day = (iso) => { const t = Date.parse(iso); return t ? new Date(t).toLocaleDateString() : ''; };
+
+  function renderUpdates() {
+    const text = document.getElementById('web-upd-text');
+    if (!text) return;
+    const go = document.getElementById('web-upd-go');
+    const check = document.getElementById('web-upd-check');
+    const note = document.getElementById('web-upd-note');
+    const s = upd || {};
+    const busy = s.pending || s.state === 'checking' || s.state === 'updating';
+    go.hidden = true;
+    check.disabled = !!busy || s.set_up === false;
+    if (!upd) { text.textContent = 'Checking…'; note.textContent = ''; return; }
+    if (s.set_up === false) {
+      text.innerHTML = '<span class="warn">Automatic updates aren\'t set up on this server.</span>';
+      note.textContent = 'Whoever runs your server can turn them on by running server/deploy.sh (see server/README-FOR-AI-AGENT.md, Updates).';
+      return;
+    }
+    const cur = s.current && s.current !== 'unknown' ? `version ${h(s.current.slice(0, 7))}${s.current_date ? ` from ${h(day(s.current_date))}` : ''}` : 'this version';
+    const newest = s.latest_subject ? `“${h(s.latest_subject)}”${s.latest_date ? ` (${h(day(s.latest_date))})` : ''}` : '';
+    if (s.pending) text.innerHTML = '<span class="spinner tiny"></span> Asking the updater…';
+    else if (s.state === 'checking' || s.state === 'updating') text.innerHTML = `<span class="spinner tiny"></span> ${h(s.message || 'Working…')}`;
+    else if (s.state === 'available') { text.innerHTML = `<b>A newer version is ready:</b> ${newest}. You have ${cur}.`; go.hidden = false; }
+    else if (s.state === 'failed') text.innerHTML = `<span class="bad">${h(s.message || 'The last update failed.')}</span> You have ${cur}.`;
+    else if (s.state === 'up-to-date') text.innerHTML = `<span class="ok">Up to date:</span> ${cur}${s.current_subject ? `, “${h(s.current_subject)}”` : ''}.`;
+    else text.innerHTML = `You have ${cur}. Press Check now to look for a newer one.`;
+    note.textContent = `${s.auto ? 'Rekit updates itself every night (around 3:30 server time) when there\'s a newer version.' : 'Nightly automatic updates are off (REKIT_AUTO_UPDATE=0).'}`
+      + ' An update rebuilds Rekit while it keeps working, then restarts it; you\'ll sign in again afterwards.'
+      + (s.checked_at ? ` Last checked ${ago(s.checked_at)}.` : '');
+  }
+
+  function waitForRestart() {
+    if (restarting) return;
+    restarting = true;
+    const d = document.createElement('div');
+    d.className = 'overlay';
+    d.innerHTML = '<div class="dialog web-card"><div class="dialog-body column"><b><span class="spinner tiny"></span> Rekit is restarting on the new version…</b><span class="muted small">This page reloads by itself when it\'s back, usually within a minute.</span></div></div>';
+    document.body.appendChild(d);
+    let seenDown = false;
+    const poll = async () => {
+      try {
+        const r = await fetch('/healthz', { cache: 'no-store' });
+        if (r.ok && seenDown) { location.reload(); return; }
+        if (!r.ok) seenDown = true;
+        // A restart signs everyone out, so a 401 means it already happened.
+        if (r.ok) {
+          const a = await fetch('/api/invoke/app_info', { method: 'POST', headers: HDR, body: '{}', credentials: 'same-origin' });
+          if (a.status === 401) { location.reload(); return; }
+        }
+      } catch { seenDown = true; }
+      // If it never went down (the update failed and was rolled back), stop waiting after a while.
+      if (!seenDown && (poll.n = (poll.n || 0) + 1) > 100) { d.remove(); restarting = false; refreshUpdates(); return; }
+      setTimeout(poll, 3000);
+    };
+    setTimeout(poll, 2000);
+  }
+
+  async function refreshUpdates() {
+    try { upd = await call('update_status', {}); } catch (e) {
+      // The server going away mid-update is the restart.
+      if (upd && upd.state === 'updating') { waitForRestart(); return; }
+      upd = { state: 'failed', message: String(e), set_up: true };
+    }
+    renderUpdates();
+    clearTimeout(updTimer);
+    const open = !document.getElementById('settings')?.hidden;
+    const busy = upd && (upd.pending || upd.state === 'checking' || upd.state === 'updating');
+    if (busy && upd.state === 'updating' && /restart/i.test(upd.message || '')) { waitForRestart(); return; }
+    if (busy || (open && upd)) updTimer = setTimeout(refreshUpdates, busy ? 2500 : 30000);
+  }
+
+  async function askUpdater(action) {
+    try { upd = await call('update_request', { action }); } catch (e) { upd = { ...(upd || {}), state: 'failed', message: String(e) }; }
+    renderUpdates();
+    clearTimeout(updTimer);
+    updTimer = setTimeout(refreshUpdates, 1500);
+  }
+
+  function wireUpdates() {
+    const settings = document.getElementById('settings');
+    const aiHead = settings && settings.querySelector('h2.set-sec');
+    if (!aiHead) return;
+    const sec = document.createElement('div');
+    sec.innerHTML = '<h2 class="label set-sec">UPDATES</h2><div class="field web-upd"><p class="small" id="web-upd-text"></p>'
+      + '<span class="row2"><button class="secondary" id="web-upd-check">Check now</button><button class="primary" id="web-upd-go" hidden>Update now</button></span>'
+      + '<span class="muted small" id="web-upd-note"></span></div>';
+    while (sec.firstChild) aiHead.parentNode.insertBefore(sec.firstChild, aiHead);
+    document.getElementById('web-upd-check').onclick = () => askUpdater('check');
+    document.getElementById('web-upd-go').onclick = () => askUpdater('update');
+    // Refresh whenever Settings opens.
+    new MutationObserver(() => { if (!settings.hidden) refreshUpdates(); }).observe(settings, { attributes: true, attributeFilter: ['hidden'] });
+    refreshUpdates();
+  }
+
   // ---------------------------------------------------------- the page, for a server
   document.addEventListener('DOMContentLoaded', () => {
     document.body.classList.add('web');
@@ -247,6 +354,7 @@
       };
       bar.appendChild(b);
     }
+    wireUpdates();
     // Toasts say "Open folder"; here that downloads it.
     new MutationObserver(() => {
       document.querySelectorAll('#toast .act').forEach((b) => { if (b.textContent === 'Open folder') b.textContent = 'Download .zip'; });
