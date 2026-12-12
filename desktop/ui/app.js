@@ -11,6 +11,7 @@ const sep = navigator.userAgent.includes('Windows') ? '\\' : '/';
 const baseName = (p) => p.split(/[\\/]/).pop();
 const stemOf = (p) => baseName(p).replace(/\.[^.]+$/, '');
 const shortAddr = (a) => a.replace(/^0x/, '').slice(-8);
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const toNum = (a) => { try { return BigInt(a); } catch { return null; } };
 
 // ------------------------------------------------------------ settings, recent
@@ -34,43 +35,112 @@ function busy(delta, text) {
     : '<span class="dot"></span> Ready';
 }
 
-function log(args, ok, note) {
-  const shown = args.map((a) => (a === S.file ? baseName(a) : /\s/.test(a) ? `"${a}"` : a)).join(' ');
-  const line = document.createElement('div');
-  line.innerHTML = `<span class="p">›</span> ${esc(shown)} <span class="${ok ? 'r-ok' : 'r-bad'}">${esc(note)}</span>`;
+// The log panel. Lines are added in batches, once per frame, so a chatty
+// Ghidra run can't flood the window.
+const LOG_MAX = 3000;
+const logQueue = [];
+function logAppend(html, cls) {
+  logQueue.push({ html, cls });
+  if (logQueue.length === 1) requestAnimationFrame(flushLog);
+}
+function flushLog() {
   const box = $('#log');
-  box.appendChild(line);
-  while (box.children.length > 60) box.firstChild.remove();
-  box.scrollTop = box.scrollHeight;
+  const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+  const frag = document.createDocumentFragment();
+  for (const { html, cls } of logQueue.splice(0)) {
+    const line = document.createElement('div');
+    if (cls) line.className = cls;
+    line.innerHTML = html;
+    frag.appendChild(line);
+  }
+  box.appendChild(frag);
+  while (box.children.length > LOG_MAX) box.firstChild.remove();
+  if (atEnd) box.scrollTop = box.scrollHeight;
+}
+const shownArgs = (args) => args.filter((a) => a !== '--json').map((a) => (/[\\/]/.test(a) && a.length > 3 ? baseName(a) : /\s/.test(a) ? `"${a}"` : a)).join(' ');
+function log(args, ok, note) {
+  logAppend(`<span class="p">›</span> ${esc(shownArgs(args))} <span class="${ok ? 'r-ok' : 'r-bad'}">${esc(note)}</span>`);
 }
 
-async function run(args, label) {
+// Long runs (decompile, export) stream rekit's progress into the log as it
+// comes, show a timer, and can be cancelled.
+const jobs = new Map(); // id -> { label, args, t0, last, tab, onLine }
+let jobSeq = 0;
+if (T?.event?.listen) {
+  T.event.listen('rekit-line', (ev) => {
+    const { id, text } = ev.payload || {};
+    const j = jobs.get(id);
+    if (!j) return;
+    j.last = text;
+    j.lines = (j.lines || 0) + 1;
+    // Tag lines with their file when more than one run is going.
+    const tag = jobs.size > 1 && j.args[1] ? `<span class="tag">${esc(baseName(j.args[1]))}</span> ` : '';
+    logAppend(`${tag}<span class="sl">${esc(text)}</span>`, /^(error|warning)/i.test(text) ? 'stream bad' : 'stream');
+    j.onLine?.(text);
+    renderJob();
+  });
+}
+function renderJob() {
+  const box = $('#job');
+  const live = [...jobs.entries()];
+  const [id, j] = live[live.length - 1] || [];
+  $('#log-cancel').hidden = !j;
+  $('#log-cancel').dataset.job = id ?? '';
+  if (!j) { box.innerHTML = ''; return; }
+  const secs = Math.floor((performance.now() - j.t0) / 1000);
+  const time = secs >= 60 ? `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}` : `${secs} s`;
+  box.innerHTML = `<span class="spinner"></span><b>${esc(j.label)}</b><span class="mono">${time}</span>${j.last ? `<span class="mono job-last">${esc(j.last)}</span>` : ''}${live.length > 1 ? `<span class="chip">+${live.length - 1} more</span>` : ''}`;
+  if ($('#logpanel').classList.contains('collapsed')) $('#log-toggle').title = j.label;
+}
+setInterval(() => { if (jobs.size) renderJob(); }, 1000);
+function cancelJob(id) {
+  if (!jobs.has(id)) return;
+  logAppend(`<span class="r-bad">Cancelling ${esc(jobs.get(id).label.toLowerCase())}…</span>`);
+  invoke('rekit_cancel', { id }).catch(() => {});
+}
+
+// opts.stream: stream progress and allow Cancel. opts.onLine(text) sees each line.
+async function run(args, label, opts = {}) {
   const t0 = performance.now();
   busy(+1, label);
+  let id = null;
   try {
-    const r = await invoke('rekit', { args });
+    let r;
+    if (opts.stream) {
+      id = ++jobSeq;
+      jobs.set(id, { label: label || 'Working', args, t0, tab: 'tab' in opts ? opts.tab : S, onLine: opts.onLine });
+      opts.onStart?.(id);
+      log(args, true, 'started');
+      renderJob();
+      r = await invoke('rekit_stream', { id, args });
+    } else {
+      r = await invoke('rekit', { args });
+    }
     const secs = ((performance.now() - t0) / 1000).toFixed(1) + ' s';
-    log(args.filter((a) => a !== '--json'), r.ok, r.ok ? `ok, ${secs}` : errorOf(r));
+    log(args, r.ok, r.cancelled ? `cancelled after ${secs}` : r.ok ? `ok, ${secs}` : errorOf(r));
     return r;
   } catch (e) {
     log(args, false, String(e));
     return { ok: false, stdout: '', stderr: 'error: ' + String(e) };
   } finally {
+    if (id != null) { jobs.delete(id); renderJob(); }
     busy(-1);
   }
 }
 
-async function runJson(args, label) {
-  const r = await run([...args, '--json'], label);
+async function runJson(args, label, opts) {
+  const r = await run([...args, '--json'], label, opts);
+  if (r.cancelled) { const e = new Error('Cancelled.'); e.cancelled = true; throw e; }
   if (!r.ok) throw new Error(errorOf(r));
   try { return JSON.parse(r.stdout); } catch { throw new Error('rekit gave output that is not JSON'); }
 }
 // With --json, rekit reports a failure as {"ok":false,"error":"..."} on stdout; otherwise as "error: ..." on stderr.
 function errorOf(r) {
+  if (r.cancelled) return 'cancelled';
   try { const j = JSON.parse(r.stdout); if (j && j.error) return String(j.error); } catch { /* not JSON */ }
   return cleanErr(r.stderr) || (r.stdout || '').trim().split('\n').pop() || 'rekit failed';
 }
-const cleanErr = (s) => (s || '').trim().split('\n').filter((l) => l.startsWith('error')).map((l) => l.replace(/^error:\s*/, '')).join('\n') || (s || '').trim();
+const cleanErr = (s) => (s || '').trim().split('\n').filter((l) => l.startsWith('error')).map((l) => l.replace(/^error:\s*/, '')).join('\n') || (s || '').trim().split('\n').slice(-12).join('\n');
 
 function toast(html, action) {
   const t = $('#toast');
@@ -82,10 +152,14 @@ function toast(html, action) {
 }
 
 // ------------------------------------------------------------ state
+// One state per open file (tab). S is the tab on screen; with no tabs it is a
+// blank state with no file.
 let S = blank();
+let tabs = [];
 function blank() {
-  return { file: null, info: null, dotnet: false, functions: [], byName: new Map(), imports: [], strings: [],
-    notes: { names: {}, comments: {} }, sel: null, view: store.get('view', 'c'), side: 'functions', cache: new Map(), filter: '', loadErr: '' };
+  return { file: null, info: null, infoErr: '', dotnet: false, functions: [], byName: new Map(), imports: [], strings: [],
+    notes: { names: {}, comments: {} }, sel: null, view: store.get('view', 'c'), side: 'functions', cache: new Map(), filter: '', loadErr: '',
+    loaded: false, loading: false, graphMode: store.get('graphMode', 'blocks'), scroll: {} };
 }
 let tools = null;
 
@@ -140,69 +214,195 @@ async function browse(multiple) {
     filters: [{ name: 'Programs', extensions: ['exe', 'dll', 'so', 'elf', 'bin', 'out', 'jar', 'class', 'pyc', 'zip', 'love'] }, { name: 'All files', extensions: ['*'] }] });
 }
 
-// ------------------------------------------------------------ opening a file
+// ------------------------------------------------------------ tabs
+function saveTabs() {
+  store.set('tabs', { files: tabs.map((t) => t.file), active: Math.max(0, tabs.indexOf(S)) });
+}
+
+function renderTabStrip() {
+  const names = tabs.map((t) => baseName(t.file));
+  const dup = (n) => names.filter((x) => x === n).length > 1;
+  $('#filetabs').innerHTML = tabs.map((t, i) => {
+    const n = names[i];
+    const folder = dup(n) ? t.file.split(/[\\/]/).slice(-2, -1)[0] : '';
+    const busyTab = t.loading || [...jobs.values()].some((j) => j.tab === t);
+    const bad = t.infoErr ? ' bad' : '';
+    return `<div class="ftab${t === S ? ' on' : ''}${bad}" role="tab" aria-selected="${t === S}" tabindex="${t === S ? 0 : -1}" data-tab="${i}" title="${esc(t.file)}">`
+      + `${busyTab ? '<span class="spinner tiny"></span>' : ''}<span class="ftab-name mono">${esc(n)}</span>${folder ? `<span class="ftab-dir">${esc(folder)}</span>` : ''}`
+      + `<button class="ftab-x" data-close-tab="${i}" aria-label="Close ${esc(n)}" title="Close (Ctrl W)">×</button></div>`;
+  }).join('') + '<button class="ftab-add" data-act="open" aria-label="Open another file" title="Open another file (Ctrl O)">+</button>';
+  $$('[data-tab]').forEach((d) => {
+    d.onclick = (e) => { if (!e.target.closest('[data-close-tab]')) activate(tabs[+d.dataset.tab]); };
+    d.onauxclick = (e) => { if (e.button === 1) { e.preventDefault(); closeTab(tabs[+d.dataset.tab]); } };
+    d.onkeydown = (e) => {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); cycleTab(e.key === 'ArrowRight' ? 1 : -1); $('.ftab.on')?.focus(); }
+    };
+  });
+  $$('[data-close-tab]').forEach((b) => { b.onclick = (e) => { e.stopPropagation(); closeTab(tabs[+b.dataset.closeTab]); }; });
+}
+// Spinners on tabs follow running jobs.
+setInterval(() => { if (tabs.length && !$('#work').hidden) { const want = tabs.map((t) => t.loading || [...jobs.values()].some((j) => j.tab === t)).join(); if (want !== renderTabStrip.last) { renderTabStrip.last = want; renderTabStrip(); } } }, 500);
+
+function rememberScroll() {
+  if (!S.file) return;
+  S.scroll = { side: $('#side-list').scrollTop, view: $('#view').scrollTop, viewX: $('#view').scrollLeft, key: S.view + ':' + S.sel };
+}
+
+function activate(st) {
+  if (!st) return;
+  if (st !== S) rememberScroll();
+  S = st;
+  show('work');
+  renderTabStrip();
+  saveTabs();
+  if (!st.loaded && !st.loading) loadTab(st);
+  else renderWorkspace(true);
+}
+
+function cycleTab(step) {
+  if (tabs.length < 2) return;
+  const i = tabs.indexOf(S);
+  activate(tabs[(i + step + tabs.length) % tabs.length]);
+}
+
+function closeTab(st) {
+  const i = tabs.indexOf(st);
+  if (i < 0) return;
+  for (const [id, j] of jobs) if (j.tab === st) cancelJob(id);
+  tabs.splice(i, 1);
+  if (st === S) {
+    if (tabs.length) { S = blank(); activate(tabs[Math.min(i, tabs.length - 1)]); }
+    else { S = blank(); show('start'); renderRecent(); updateNotesStatus(); }
+  } else renderTabStrip();
+  saveTabs();
+}
+
 async function openFile(path) {
   if (!path) return;
+  const have = tabs.find((t) => t.file === path);
+  if (have) { activate(have); return; }
+  const st = blank();
+  st.file = path;
+  tabs.push(st);
+  activate(st);
+}
+
+function reloadTab() {
+  const i = tabs.indexOf(S);
+  if (i < 0) return;
+  const st = blank();
+  st.file = S.file;
+  st.view = S.view;
+  st.graphMode = S.graphMode;
+  for (const [id, j] of jobs) if (j.tab === S) cancelJob(id);
+  tabs[i] = st;
   S = blank();
-  S.file = path;
-  show('work');
-  $('#ws-name').textContent = baseName(path);
-  $('#ws-format').textContent = '…';
-  $('#ws-kind').textContent = 'analyzing';
-  $('#ws-facts').textContent = '';
-  $('#side-list').innerHTML = '<div class="more"><span class="spinner"></span>Finding functions…</div>';
-  $('#view').innerHTML = '';
-  renderTabs();
+  activate(st);
+}
+
+// ------------------------------------------------------------ opening a file
+// Loads one tab's file. Runs while other tabs are on screen: it fills `st` and
+// only draws when `st` is the tab showing.
+async function loadTab(st) {
+  st.loading = true;
+  const path = st.file;
+  const here = () => st === S && tabs.includes(st);
+  if (here()) renderWorkspace();
   try {
-    S.info = await runJson(['info', path], 'Identifying');
+    st.info = await runJson(['info', path], 'Identifying');
   } catch (e) {
-    $('#side-list').innerHTML = '';
-    $('#view').innerHTML = placeholder('rekit could not read this file', esc(e.message));
-    $('#ws-format').textContent = 'unknown';
-    $('#ws-kind').textContent = 'not a program rekit reads';
+    st.infoErr = e.message;
+    st.loading = false; st.loaded = true;
+    if (here()) renderWorkspace();
     return;
   }
-  const notes = S.info.notes || [];
-  S.dotnet = notes.some((n) => /\.NET|managed|CLR/i.test(n));
-  if (S.dotnet && S.view !== 'c') S.view = 'c';
-  const kind = S.dotnet ? '.NET (C#)' : (notes.find((n) => /compiler|built with|MSVC|GCC|Go |Rust|Unity|Python|VB6|UPX|packed/i.test(n)) || 'native code');
-  $('#ws-format').textContent = `${S.info.format} · ${S.info.arch}`;
-  $('#ws-kind').textContent = kind.length > 48 ? kind.slice(0, 46) + '…' : kind;
+  const notes = st.info.notes || [];
+  st.dotnet = notes.some((n) => /\.NET|managed|CLR/i.test(n));
+  if (st.dotnet && st.view !== 'c') st.view = 'c';
+  if (here()) renderHeader();
 
   const [imps, strs, nts] = await Promise.all([
     runJson(['imports', path, '--limit', '100000'], 'Reading imports').catch(() => []),
     runJson(['strings', path, '--min', '5', '--limit', '50000'], 'Reading strings').catch(() => []),
     runJson(['notes', path], 'Reading your notes').catch(() => null),
   ]);
-  S.imports = imps; S.strings = strs; if (nts) S.notes = nts;
-  if (!S.dotnet) {
+  st.imports = imps; st.strings = strs; if (nts) st.notes = nts;
+  if (!st.dotnet) {
     try {
-      S.functions = await runJson(['functions', path, '--limit', '1000000'], 'Finding functions');
+      st.functions = await runJson(['functions', path, '--limit', '1000000'], 'Finding functions');
     } catch (e) {
-      S.loadErr = e.message;
+      st.loadErr = e.message;
     }
   }
-  indexFunctions();
-  $('#ws-facts').textContent = `entry ${S.info.entry || '–'} · base ${S.info.image_base} · ${S.functions.length} functions · ${S.imports.length} imports`;
-  addRecent(path, `${S.info.format} ${S.info.arch} · ${S.dotnet ? '.NET' : S.functions.length + ' functions'}`);
-  updateNotesStatus();
-  renderSide();
-  const first = S.byName.get('main') || S.byName.get('WinMain') || containing(S.info.entry) || S.functions[0];
-  if (first) select(first.addr); else renderView();
+  indexFunctions(st);
+  addRecent(path, `${st.info.format} ${st.info.arch} · ${st.dotnet ? '.NET' : st.functions.length + ' functions'}`);
+  const first = st.byName.get('main') || st.byName.get('WinMain') || containing(st.info.entry, st) || st.functions[0];
+  st.sel = first ? first.addr : null;
+  st.loading = false; st.loaded = true;
+  if (here()) renderWorkspace();
   window.dispatchEvent(new CustomEvent('rekit:file-opened', { detail: { path } }));
 }
 
-function indexFunctions() {
-  S.byName = new Map(S.functions.map((f) => [f.name, f]));
+// Draws the whole workspace for S: after switching tabs, or as a tab loads.
+function renderWorkspace(restore) {
+  renderHeader();
+  updateNotesStatus();
+  $('#filter').value = S.filter;
+  if (S.infoErr) {
+    $('#side-list').innerHTML = '';
+    $('#view').innerHTML = placeholder('rekit could not read this file', esc(S.infoErr) + '<p><button class="secondary" data-act="reload">Try again</button> <button class="link" data-act="close">Close this tab</button></p>');
+    wireCode();
+    clearInspector();
+    return;
+  }
+  if (!S.loaded) {
+    renderTabs();
+    $('#side-list').innerHTML = '<div class="more"><span class="spinner"></span>Finding functions…</div>';
+    $('#view').innerHTML = '';
+    $('#view-title').textContent = '';
+    clearInspector();
+    return;
+  }
+  renderSide();
+  const scroll = restore ? S.scroll : null;
+  if (scroll) $('#side-list').scrollTop = scroll.side;
+  const f = S.functions.find((x) => x.addr === S.sel);
+  if (f) { fillInspector(f); loadRelations(f); } else clearInspector();
+  renderView().then(() => {
+    if (scroll && scroll.key === S.view + ':' + S.sel) { $('#view').scrollTop = scroll.view; $('#view').scrollLeft = scroll.viewX; }
+  });
 }
-function containing(addr) {
+
+function renderHeader() {
+  $('#ws-name').textContent = S.file ? baseName(S.file) : '';
+  $('#ws-name').title = S.file || '';
+  if (S.infoErr) { $('#ws-format').textContent = 'unknown'; $('#ws-kind').textContent = 'not a program rekit reads'; $('#ws-facts').textContent = ''; return; }
+  if (!S.info) { $('#ws-format').textContent = '…'; $('#ws-kind').textContent = 'analyzing'; $('#ws-facts').textContent = ''; return; }
+  const notes = S.info.notes || [];
+  const kind = S.dotnet ? '.NET (C#)' : (notes.find((n) => /compiler|built with|MSVC|GCC|Go |Rust|Unity|Python|VB6|UPX|packed/i.test(n)) || 'native code');
+  $('#ws-format').textContent = `${S.info.format} · ${S.info.arch}`;
+  $('#ws-kind').textContent = kind.length > 48 ? kind.slice(0, 46) + '…' : kind;
+  $('#ws-facts').textContent = S.loaded ? `entry ${S.info.entry || '–'} · base ${S.info.image_base} · ${S.functions.length} functions · ${S.imports.length} imports` : '';
+}
+
+function clearInspector() {
+  $('#in-name').value = ''; $('#in-name').dataset.orig = '';
+  $('#in-comment').value = ''; $('#in-comment').dataset.orig = '';
+  ['#st-blocks', '#st-insns', '#st-callers'].forEach((s) => { $(s).textContent = '–'; });
+  $('#callers').innerHTML = ''; $('#callees').innerHTML = '';
+}
+
+function indexFunctions(st = S) {
+  st.byName = new Map(st.functions.map((f) => [f.name, f]));
+}
+function containing(addr, st = S) {
   const a = addr != null ? toNum(addr) : null;
   if (a == null) return null;
-  return S.functions.find((f) => { const s = toNum(f.addr); return a >= s && a < s + BigInt(Math.max(1, f.size)); }) || null;
+  return st.functions.find((f) => { const s = toNum(f.addr); return a >= s && a < s + BigInt(Math.max(1, f.size)); }) || null;
 }
 function updateNotesStatus() {
   const n = Object.keys(S.notes.names || {}).length, c = Object.keys(S.notes.comments || {}).length;
-  $('#status-notes').textContent = S.file ? `${n} names · ${c} comments saved in ${baseName(S.file)}.rekit.json` : '';
+  $('#status-notes').textContent = S.file && S.loaded && !S.infoErr ? `${n} names · ${c} comments saved in ${baseName(S.file)}.rekit.json` : '';
 }
 
 // ------------------------------------------------------------ navigator
@@ -263,14 +463,14 @@ function fillInspector(f) {
 }
 
 async function loadRelations(f) {
-  const sel = f.addr;
+  const st = S, sel = f.addr;
   $('#callers').innerHTML = '<div class="more"><span class="spinner"></span></div>';
   $('#callees').innerHTML = '';
-  const [refs, cg] = await Promise.all([
-    runJson(['xrefs', S.file, '--to', f.addr, '--limit', '500'], 'Finding callers').catch(() => []),
-    runJson(['callgraph', S.file, '--at', f.addr], 'Finding calls').catch(() => []),
-  ]);
-  if (S.sel !== sel) return;
+  const [refs, cg] = await cached('rel:' + f.addr, () => Promise.all([
+    runJson(['xrefs', st.file, '--to', f.addr, '--limit', '500'], 'Finding callers').catch(() => []),
+    runJson(['callgraph', st.file, '--at', f.addr], 'Finding calls').catch(() => []),
+  ]));
+  if (st !== S || st.sel !== sel) return;
   const calls = refs.filter((r) => /call/i.test(r.kind));
   $('#callers').innerHTML = calls.length
     ? calls.slice(0, 200).map((r) => `<button class="ref" data-goto="${esc(r.from)}"><span>${esc(r.function || r.from)}</span><span class="m">${esc(r.from)}</span></button>`).join('')
@@ -291,10 +491,12 @@ function wireRefs() {
 }
 
 async function showRefs(target, what) {
+  const st = S;
   $('#refs-title').textContent = `REFERENCES TO ${what === 'string' ? 'STRING' : target.toUpperCase()}`;
   $('#callers').innerHTML = '<div class="more"><span class="spinner"></span></div>';
   $('#callees').innerHTML = '';
-  const refs = await runJson(['xrefs', S.file, '--to', target, '--limit', '500'], 'Finding references').catch((e) => ({ err: e.message }));
+  const refs = await runJson(['xrefs', st.file, '--to', target, '--limit', '500'], 'Finding references').catch((e) => ({ err: e.message }));
+  if (st !== S) return;
   if (refs.err) { $('#callers').innerHTML = `<div class="muted small">${esc(refs.err)}</div>`; return; }
   $('#callers').innerHTML = refs.length
     ? refs.map((r) => `<button class="ref" data-goto="${esc(r.from)}"><span>${esc(r.function || '?')}</span><span class="m">${esc(r.from)}</span></button>`).join('')
@@ -303,29 +505,31 @@ async function showRefs(target, what) {
 }
 
 async function saveNames() {
-  const f = S.functions.find((x) => x.addr === S.sel);
+  const st = S;
+  const f = st.functions.find((x) => x.addr === st.sel);
   if (!f) return;
   const name = $('#in-name').value.trim(), comment = $('#in-comment').value;
   let changed = false;
   if (name && name !== $('#in-name').dataset.orig) {
-    const r = await run(['rename', S.file, f.addr, name], 'Renaming');
+    const r = await run(['rename', st.file, f.addr, name], 'Renaming');
     if (!r.ok) { toast(esc(errorOf(r))); return; }
     changed = true;
   }
   if (comment !== $('#in-comment').dataset.orig) {
-    const r = await run(['comment', S.file, f.addr, comment], 'Saving comment');
+    const r = await run(['comment', st.file, f.addr, comment], 'Saving comment');
     if (!r.ok) { toast(esc(errorOf(r))); return; }
     changed = true;
   }
   if (!changed) return;
-  const [fns, nts] = await Promise.all([runJson(['functions', S.file, '--limit', '1000000'], 'Updating').catch(() => null), runJson(['notes', S.file]).catch(() => null)]);
-  if (fns) { S.functions = fns; indexFunctions(); }
-  if (nts) S.notes = nts;
-  S.cache.clear();
+  const [fns, nts] = await Promise.all([runJson(['functions', st.file, '--limit', '1000000'], 'Updating').catch(() => null), runJson(['notes', st.file]).catch(() => null)]);
+  if (fns) { st.functions = fns; indexFunctions(st); }
+  if (nts) st.notes = nts;
+  st.cache.clear();
+  toast('Saved. Every view, decompile and export now uses it.');
+  if (st !== S) return;
   updateNotesStatus();
   renderSide();
   select(f.addr);
-  toast('Saved. Every view, decompile and export now uses it.');
 }
 
 // ------------------------------------------------------------ center views
@@ -335,54 +539,67 @@ function placeholder(title, body) {
 function loading(text) {
   return `<div class="placeholder"><span class="spinner"></span>${esc(text)}</div>`;
 }
-
-async function cached(key, make) {
-  if (!S.cache.has(key)) S.cache.set(key, make().catch((e) => ({ __err: e.message })));
-  return S.cache.get(key);
+// A loading message for a streamed run: shows its latest progress line and a Cancel button.
+function loadingJob(text, key) {
+  return `<div class="placeholder"><span class="spinner"></span>${esc(text)}<div class="mono small load-progress" data-key="${esc(key)}"></div><p><button class="secondary" data-act="cancel-tab">Cancel</button></p></div>`;
 }
+const progressTo = (key) => (text) => { const el = document.querySelector(`.load-progress[data-key="${CSS.escape(key)}"]`); if (el) el.textContent = text; };
+
+// Per tab. A cancelled run isn't kept, so the next look runs it again.
+async function cached(key, make) {
+  const st = S;
+  if (!st.cache.has(key)) {
+    st.cache.set(key, make().catch((e) => {
+      if (e.cancelled) st.cache.delete(key);
+      return { __err: e.message, __cancelled: !!e.cancelled };
+    }));
+  }
+  return st.cache.get(key);
+}
+const cancelledHtml = (what) => placeholder(`${what} cancelled`, `<p><button class="primary" data-act="rerun-view">Run it again</button></p>`);
 
 async function renderView() {
   renderTabs();
   store.set('view', S.view);
   const f = S.functions.find((x) => x.addr === S.sel);
   const view = $('#view');
+  view.classList.toggle('view-graph', S.view === 'cfg' && !!f);
   $('#view-title').textContent = f ? `${f.name} · ${f.addr} · ${f.size} bytes` : (S.dotnet ? 'whole assembly' : '');
   const token = (renderView.token = (renderView.token || 0) + 1);
   const still = () => token === renderView.token;
 
   if (S.view === 'c') {
     if (S.dotnet) {
-      view.innerHTML = loading('Decompiling the assembly with ILSpy…');
-      const r = await cached('c:all', () => runJson(['decompile', S.file, '--with', 'ilspy', ...toolArgs()], 'Decompiling (ILSpy)'));
+      view.innerHTML = loadingJob('Decompiling the assembly with ILSpy…', 'c:all');
+      wireCode();
+      const r = await cached('c:all', () => runJson(['decompile', S.file, '--with', 'ilspy', ...toolArgs()], 'Decompiling (ILSpy)', { stream: true, onLine: progressTo('c:all') }));
       if (!still()) return;
-      view.innerHTML = r.__err ? decompileError(r.__err, true) : codeHtml(r.code || '', 'cs');
+      view.innerHTML = r.__cancelled ? cancelledHtml('Decompile') : r.__err ? decompileError(r.__err, true) : codeHtml(r.code || '', 'cs');
       wireCode();
       return;
     }
     if (!f) { view.innerHTML = placeholder('Pick a function', 'Choose one on the left, or type an address or name in Go to (Ctrl K).'); return; }
-    view.innerHTML = loading(usesGhidra()
-      ? `Decompiling ${f.name} with Ghidra… The first time for a file, Ghidra analyzes the whole program, which can take a few minutes. After that it takes seconds.`
-      : `Decompiling ${f.name}…`);
-    const r = await cached('c:' + f.addr, () => runJson(['decompile', S.file, '--at', f.addr, ...nativeArgs()], 'Decompiling'));
+    const key = 'c:' + f.addr;
+    view.innerHTML = loadingJob(usesGhidra()
+      ? `Decompiling ${f.name} with Ghidra… The first time for a file, Ghidra analyzes the whole program, which can take a few minutes. After that it takes seconds. The log below shows how it's going.`
+      : `Decompiling ${f.name}…`, key);
+    wireCode();
+    const r = await cached(key, () => runJson(['decompile', S.file, '--at', f.addr, ...nativeArgs()], `Decompiling ${f.name}`, { stream: true, onLine: progressTo(key) }));
     if (!still()) return;
     const item = Array.isArray(r) ? r[0] : null;
-    view.innerHTML = r.__err ? decompileError(r.__err, false) : item?.code ? codeHtml(item.code, 'c') : decompileError(item?.error || 'Ghidra returned nothing for this function.', false);
+    view.innerHTML = r.__cancelled ? cancelledHtml('Decompile') : r.__err ? decompileError(r.__err, false) : item?.code ? codeHtml(item.code, 'c') : decompileError(item?.error || 'Ghidra returned nothing for this function.', false);
     wireCode();
     return;
   }
   if (!f) { view.innerHTML = placeholder(S.dotnet ? 'Not for .NET' : 'Pick a function', S.dotnet ? '.NET programs are bytecode: use Decompile for their C#.' : 'Choose one on the left.'); return; }
 
-  if (S.view === 'asm' || S.view === 'cfg') {
+  if (S.view === 'cfg') { await renderGraph(view, f, still); return; }
+  if (S.view === 'asm') {
     view.innerHTML = loading('Disassembling…');
     const lines = await cached('asm:' + f.addr, () => runJson(['disasm', S.file, '--at', f.addr, '--until-ret', '--count', '20000'], 'Disassembling'));
-    let cfg = null;
-    if (S.view === 'cfg') cfg = await cached('cfg:' + f.addr, () => runJson(['cfg', S.file, '--at', f.addr], 'Building the graph'));
     if (!still()) return;
     if (lines.__err) { view.innerHTML = placeholder('Could not disassemble', esc(lines.__err)); return; }
-    if (S.view === 'asm') { view.innerHTML = asmHtml(lines); wireCode(); return; }
-    if (cfg.__err) { view.innerHTML = placeholder('Could not build the graph', esc(cfg.__err)); return; }
-    view.innerHTML = cfgHtml(cfg, lines);
-    view.querySelectorAll('[data-blk]').forEach((a) => { a.onclick = () => { const t = view.querySelector(`#b-${a.dataset.blk}`); if (t) t.scrollIntoView({ block: 'center', behavior: 'smooth' }); }; });
+    view.innerHTML = asmHtml(lines);
     wireCode();
     return;
   }
@@ -392,6 +609,177 @@ async function renderView() {
   const r = await cached('hex:' + f.addr, () => runJson(['hexdump', S.file, '--addr', f.addr, '--len', String(len)], 'Reading bytes'));
   if (!still()) return;
   view.innerHTML = r.__err ? placeholder('Could not read bytes', esc(r.__err)) : hexHtml(r.hex || '', toNum(f.addr), r.offset);
+}
+
+// ------------------------------------------------------------ graph view
+// Two graphs: the selected function's basic blocks, or the call graph around it.
+const GRAPH_MAX_BLOCKS = 1200;
+const CALLS_MAX_NODES = 160;
+let graph = null; // the mounted graph (graph.js)
+
+async function renderGraph(view, f, still) {
+  const mode = S.graphMode === 'calls' ? 'calls' : 'blocks';
+  const st = S;
+  view.innerHTML = loading(mode === 'calls' ? 'Reading the call graph…' : 'Building the graph…');
+  let spec, info;
+  if (mode === 'calls') {
+    const cg = await cached('cg:all', () => runJson(['callgraph', st.file, '--limit', '1000000'], 'Reading the call graph'));
+    if (!still()) return;
+    if (cg.__err) { view.innerHTML = graphBar(mode, '') + placeholder('Could not read the call graph', esc(cg.__err)); wireGraphBar(); return; }
+    ({ spec, info } = callGraphSpec(cg, f));
+  } else {
+    // The disassembly and block list come from separate runs; both are cached.
+    const [lines, cfg] = await Promise.all([
+      cached('asm:' + f.addr, () => runJson(['disasm', st.file, '--at', f.addr, '--until-ret', '--count', '20000'], 'Disassembling')),
+      cached('cfg:' + f.addr, () => runJson(['cfg', st.file, '--at', f.addr], 'Building the graph')),
+    ]);
+    if (!still()) return;
+    const err = cfg.__err || (lines.__err && !Array.isArray(lines) ? lines.__err : null);
+    if (err) { view.innerHTML = graphBar(mode, '') + placeholder('Could not build the graph', esc(err)); wireGraphBar(); return; }
+    ({ spec, info } = blockGraphSpec(cfg, Array.isArray(lines) ? lines : [], f));
+  }
+  if (!spec) { view.innerHTML = graphBar(mode, '') + placeholder(info.title, info.body); wireGraphBar(); wireCode(); return; }
+  view.innerHTML = graphBar(mode, info) + '<div class="gwrap"></div>';
+  graph = RekitGraph.mount(view.querySelector('.gwrap'), {
+    ...spec,
+    onZoom: (s) => { const z = view.querySelector('#g-zoom'); if (z) z.textContent = Math.round(s * 100) + '%'; },
+  });
+  wireGraphBar();
+  wireCode();
+}
+
+function graphBar(mode, info) {
+  const seg = (m, label, key) => `<button role="radio" aria-checked="${mode === m}" data-gmode="${m}" title="${label} (${key})">${label}</button>`;
+  const calls = mode === 'calls'
+    ? `<label class="gopt">Calls <select id="g-depth" class="select tiny">${[1, 2, 3, 4].map((d) => `<option value="${d}"${(S.cgDepth || 2) === d ? ' selected' : ''}>${d} deep</option>`).join('')}</select></label>`
+      + `<label class="gopt"><input type="checkbox" id="g-imports"${S.cgImports ? ' checked' : ''}> Imports</label>`
+    : '';
+  return `<div class="gbar"><div class="seg" role="radiogroup" aria-label="Graph">${seg('blocks', 'Blocks', 'B')}${seg('calls', 'Calls', 'C')}</div>${calls}`
+    + `<span class="muted small ginfo" title="${info?.text ? esc(info.text) : ''}">${info?.text ? esc(info.text) : ''}</span>`
+    + (info ? `<span class="muted small legend">${mode === 'blocks' ? '<i class="lg taken"></i>taken <i class="lg fall"></i>not taken <i class="lg jump"></i>jump <i class="lg back"></i>loop' : '<i class="lg call"></i>calls <i class="lg back"></i>recursion'}</span>` : '')
+    + `<button class="icon-btn sm" data-g="out" aria-label="Zoom out" title="Zoom out (−)">−</button><button class="link mono small" data-g="100" id="g-zoom" title="Actual size">100%</button><button class="icon-btn sm" data-g="in" aria-label="Zoom in" title="Zoom in (+)">+</button><button class="secondary sm" data-g="fit" title="Fit to window (0)">Fit</button></div>`;
+}
+function wireGraphBar() {
+  const view = $('#view');
+  view.querySelectorAll('[data-gmode]').forEach((b) => { b.onclick = () => setGraphMode(b.dataset.gmode); });
+  view.querySelectorAll('[data-g]').forEach((b) => {
+    b.onclick = () => { if (!graph) return; const g = b.dataset.g; g === 'fit' ? graph.fit() : g === '100' ? graph.zoom100() : graph.zoomBy(g === 'in' ? 1.25 : 0.8); };
+  });
+  const d = view.querySelector('#g-depth');
+  if (d) d.onchange = () => { S.cgDepth = +d.value; renderView(); };
+  const i = view.querySelector('#g-imports');
+  if (i) i.onchange = () => { S.cgImports = i.checked; renderView(); };
+}
+function setGraphMode(m) {
+  S.graphMode = m;
+  store.set('graphMode', m);
+  if (S.view !== 'cfg') S.view = 'cfg';
+  renderView();
+}
+
+function blockGraphSpec(cfg, lines, f) {
+  const blocks = cfg.blocks || [];
+  if (!blocks.length) return { info: { title: 'No blocks', body: 'rekit found no basic blocks for this function.' } };
+  if (blocks.length > GRAPH_MAX_BLOCKS) return { info: { title: 'Too big to draw', body: `${blocks.length} blocks. Use Disassembly for this one.` } };
+  const id = (a) => a.replace(/^0x/, '');
+  const starts = new Set(blocks.map((b) => b.start));
+  // Assign each instruction to its block (both lists are in address order).
+  const sorted = lines.map((l) => ({ l, a: toNum(l.addr) })).filter((x) => x.a != null);
+  const inBlock = (b) => { const s = toNum(b.start), e = toNum(b.end); return sorted.filter((x) => x.a >= s && x.a < e).map((x) => x.l); };
+  const exitText = { return: 'returns', leave: 'leaves', switch: 'switch', branch: '', jump: '', fallthrough: '' };
+  const nodes = blocks.map((b, k) => ({
+    id: b.start, domId: id(b.start), order: k, b, lines: inBlock(b),
+    cls: [k === 0 ? 'entry' : '', b.exit === 'return' ? 'ret' : '', b.exit === 'leave' ? 'leave' : ''].join(' '),
+  }));
+  const edges = [];
+  blocks.forEach((b) => (b.succs || []).forEach((s, i) => {
+    if (!starts.has(s)) return;
+    const kind = b.exit === 'branch' ? (i === 0 ? 'taken' : 'fall') : b.exit === 'switch' ? 'case' : 'jump';
+    edges.push({ from: b.start, to: s, kind, title: `${b.start} → ${s}${kind === 'taken' ? ' (branch taken)' : kind === 'fall' ? ' (not taken)' : ''}` });
+  }));
+  const html = (n) => {
+    const b = n.b;
+    const head = `<div class="gn-h"><span>${esc(shortAddr(b.start))}${n.order === 0 ? ' · entry' : ''}</span><span class="x">${exitText[b.exit] || ''}</span></div>`;
+    const body = n.lines.length
+      ? n.lines.map((l) => {
+        const sp = l.text.indexOf(' ');
+        const mn = sp < 0 ? l.text : l.text.slice(0, sp), ops = sp < 0 ? '' : l.text.slice(sp + 1);
+        const cm = l.comment ? (S.byName.has(l.comment) ? ` <span class="cm">; <span class="k-fn" data-goto-name="${esc(l.comment)}">${esc(l.comment)}</span></span>` : ` <span class="cm">; ${esc(l.comment)}</span>`) : '';
+        return `<div class="gl"><span class="ga">${esc(shortAddr(l.addr))}</span><span class="mn ${mnClass(mn)}">${esc(mn)}</span> ${esc(ops)}${cm}</div>`;
+      }).join('')
+      : `<div class="gl muted">${b.instructions} instructions</div>`;
+    return head + body;
+  };
+  return {
+    spec: { nodes, edges, html, root: blocks[0].start, label: `Flow graph of ${f.name}` },
+    info: { text: `${blocks.length} blocks · ${edges.length} edges · click a block to light up its edges` },
+  };
+}
+
+function callGraphSpec(cg, f) {
+  const byName = new Map(cg.map((n) => [n.function, n]));
+  const byAddr = new Map(cg.map((n) => [n.addr, n]));
+  const callers = new Map();
+  cg.forEach((n) => (n.calls || []).forEach((c) => { if (!callers.has(c)) callers.set(c, []); callers.get(c).push(n.function); }));
+  const center = byAddr.get(f.addr)?.function || f.name;
+  const depth = S.cgDepth || 2;
+  const nodes = new Map(); // name -> {level, kind}
+  let hidden = 0;
+  const add = (name, level, kind) => {
+    if (nodes.has(name)) return true;
+    if (nodes.size >= CALLS_MAX_NODES) { hidden++; return false; }
+    nodes.set(name, { level, kind });
+    return true;
+  };
+  add(center, 0, 'center');
+  (callers.get(center) || []).forEach((c) => add(c, -1, 'caller'));
+  let frontier = [center];
+  for (let d = 1; d <= depth && frontier.length; d++) {
+    const next = [];
+    for (const n of frontier) for (const c of byName.get(n)?.calls || []) if (!nodes.has(c) && add(c, d, 'callee')) next.push(c);
+    frontier = next;
+  }
+  // Edges one level down only (callers into the center, calls out of each level),
+  // so the picture reads as a tree. Other links show as "N callers" on the box.
+  const edges = [];
+  for (const [name, n] of nodes) {
+    for (const c of byName.get(name)?.calls || []) {
+      const m = nodes.get(c);
+      if (!m) continue;
+      if (m.level === n.level + 1 || (c === name && n.kind === 'center')) edges.push({ from: name, to: c, kind: 'call', title: `${name} calls ${c}` });
+    }
+  }
+  if (S.cgImports) {
+    for (const [name, n] of [...nodes]) {
+      if (n.kind === 'caller' || n.level >= depth || n.kind === 'import') continue;
+      for (const imp of byName.get(name)?.imports || []) {
+        const key = 'import:' + imp;
+        if (add(key, n.level + 1, 'import')) edges.push({ from: name, to: key, kind: 'import' });
+      }
+    }
+  }
+  const fnOf = (name) => S.byName.get(name) || (byName.get(name) ? S.functions.find((x) => x.addr === byName.get(name).addr) : null);
+  const list = [...nodes.entries()];
+  const domId = (s) => s.replace(/[^A-Za-z0-9_-]/g, (c) => '_' + c.charCodeAt(0).toString(16));
+  const specNodes = list.map(([name, n], i) => ({ id: name, domId: domId(name), order: i, kind: n.kind, rank: n.level + 1, cls: 'cg cg-' + n.kind }));
+  const html = (n) => {
+    if (n.kind === 'import') return `<div class="cg-n">${esc(n.id.slice(7))}</div><div class="cg-a">import</div>`;
+    const fn = fnOf(n.id);
+    const nCallers = (callers.get(n.id) || []).length;
+    return `<div class="cg-n">${esc(n.id)}</div><div class="cg-a">${fn ? esc(shortAddr(fn.addr)) + ' · ' + fn.size + ' B' : 'not in the list'}${nCallers > 1 ? ` · ${nCallers} callers` : ''}</div>`;
+  };
+  const onNode = (name) => {
+    if (name.startsWith('import:')) { showRefs(name.slice(7), 'import'); return; }
+    if (name === center) return;
+    const fn = fnOf(name);
+    if (fn) select(fn.addr);
+    else toast(`${esc(name)} isn't a function rekit found in this file.`);
+  };
+  const nCallees = list.filter(([, n]) => n.kind === 'callee').length;
+  return {
+    spec: { nodes: specNodes, edges, html, root: center, onNode, label: `Call graph around ${center}` },
+    info: { text: `${plural((callers.get(center) || []).length, 'caller')} · ${plural(nCallees, 'function')} called${hidden ? ` · ${hidden} more not shown: lower the depth` : ''} · click a box to go there` },
+  };
 }
 
 function decompileError(msg, dotnet) {
@@ -448,17 +836,6 @@ function asmHtml(lines) {
   if (!lines.length) return placeholder('No instructions', 'rekit could not decode code here.');
   return `<div class="code">${lines.map((l) => (l.label ? `<div class="asm-label">${esc(l.label)}:</div>` : '') + asmLine(l)).join('')}</div>`;
 }
-function cfgHtml(cfg, lines) {
-  const blocks = cfg.blocks || [];
-  if (!blocks.length) return placeholder('No blocks', 'rekit found no basic blocks for this function.');
-  const id = (a) => a.replace(/^0x/, '');
-  const inBlock = (b) => { const s = toNum(b.start), e = toNum(b.end); return lines.filter((l) => { const a = toNum(l.addr); return a >= s && a < e; }); };
-  return `<div class="cfg">${blocks.map((b, k) => {
-    const body = inBlock(b).map((l) => `<div>${esc(l.text)}${l.comment ? ` <span class="cm" style="color:var(--green)">; ${esc(l.comment)}</span>` : ''}</div>`).join('');
-    const succ = (b.succs || []).map((s) => `<a data-blk="${id(s)}">${esc(s)}</a>`).join('');
-    return `${k ? '<div class="arrow">↓</div>' : ''}<div class="blk${k === 0 ? ' entry' : ''}" id="b-${id(b.start)}"><div class="blk-h"><span>${esc(b.start)}${k === 0 ? ' · entry' : ''}</span><span class="x">${b.instructions} instr. · ${esc(b.exit)}</span></div>${body}${succ ? `<div class="blk-succ">then →${succ}</div>` : ''}</div>`;
-  }).join('')}</div>`;
-}
 function hexHtml(hex, base, offset) {
   const bytes = hex.match(/../g) || [];
   let out = '<div class="code">';
@@ -494,12 +871,15 @@ function goTo(q) {
 
 // ------------------------------------------------------------ export
 async function exportSource() {
-  if (!S.file || !T) return;
+  const st = S;
+  if (!st.file || !T) return;
   const dir = await T.dialog.open({ directory: true, title: 'Where should the source project go?' });
   if (!dir) return;
-  const out = dir.replace(/[\\/]$/, '') + sep + stemOf(S.file) + '-src';
-  toast('Exporting… this decompiles every function, so it can take a while.');
-  const r = await run(['export', S.file, '--out', out, '--json', ...(S.dotnet ? toolArgs() : nativeArgs())], 'Exporting source');
+  const out = dir.replace(/[\\/]$/, '') + sep + stemOf(st.file) + '-src';
+  toast('Exporting… this decompiles every function, so it can take a while. The log shows how it\'s going, and Cancel stops it.');
+  showLog();
+  const r = await run(['export', st.file, '--out', out, '--json', ...(st.dotnet ? toolArgs() : nativeArgs())], `Exporting ${baseName(st.file)}`, { stream: true, tab: st });
+  if (r.cancelled) { toast('Export cancelled. The folder may hold a partial project.'); return; }
   if (!r.ok) { toast(esc(errorOf(r))); return; }
   let j = {}; try { j = JSON.parse(r.stdout); } catch { /* text output */ }
   const line = j.language === 'csharp' ? 'C# project written.' : `${j.functions ?? '?'} functions exported${j.compile != null ? `, ${j.compile} compile` : ''}.`;
@@ -620,7 +1000,7 @@ const STEPS = [
   ['export', 'Export source', 'Decompile everything into a buildable project + compile report'],
   ['report', 'Write report', 'summary.md in the run folder'],
 ];
-const A = { files: [], on: new Set(store.get('autoSteps', ['info', 'functions', 'strings', 'report'])), running: false, stop: false, dir: null };
+const A = { job: null, files: [], on: new Set(store.get('autoSteps', ['info', 'functions', 'strings', 'report'])), running: false, stop: false, dir: null };
 
 function renderAuto() {
   $('#auto-count').textContent = `${A.files.length} file${A.files.length === 1 ? '' : 's'}`;
@@ -643,7 +1023,7 @@ function addAutoFiles(paths) {
   renderAuto();
 }
 async function runAuto() {
-  if (A.running) { A.stop = true; return; }
+  if (A.running) { A.stop = true; if (A.job != null) cancelJob(A.job); renderAuto(); return; }
   A.running = true; A.stop = false;
   const d = new Date(), pad = (n) => String(n).padStart(2, '0');
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
@@ -683,7 +1063,13 @@ async function runAuto() {
     });
     await step('export', async () => {
       const out = A.dir + sep + stemOf(f.path) + '-src';
-      const r = await run(['export', f.path, '--out', out, '--json', ...(dotnet ? toolArgs() : nativeArgs())], 'Automatic: export');
+      const r = await run(['export', f.path, '--out', out, '--json', ...(dotnet ? toolArgs() : nativeArgs())], `Automatic: export ${baseName(f.path)}`, {
+        stream: true, tab: null,
+        onStart: (id) => { A.job = id; },
+        onLine: (t) => { f.detail = 'Export source: ' + t; renderAuto(); },
+      });
+      A.job = null;
+      if (r.cancelled) throw new Error('stopped');
       if (!r.ok) throw new Error(errorOf(r));
       const j = JSON.parse(r.stdout);
       const line = j.language === 'csharp' ? 'C# project' : `${j.functions} functions, ${j.compile ?? '?'} compile`;
@@ -717,19 +1103,76 @@ function openSettings() {
 async function act(a) {
   closeMenus();
   if (onboardAct(a)) return; // updates and the tour (onboard.js)
-  if (a === 'open') { const p = await browse(false); if (p) openFile(p); }
-  else if (a === 'close') { S = blank(); show('start'); renderRecent(); updateNotesStatus(); }
+  if (a === 'open') { const p = await browse(true); openMany(p); }
+  else if (a === 'close') { if (S.file) closeTab(S); }
   else if (a === 'export') exportSource();
+  else if (a === 'view:calls') setGraphMode('calls');
+  else if (a === 'view:blocks') setGraphMode('blocks');
   else if (a === 'recover') { const p = await browse(false); if (p) startRecover(p); }
   else if (a === 'recover-open') { if (S.file) startRecover(S.file); }
   else if (a === 'recover-close') { if (!R.running) $('#recover').hidden = true; else toast('Still recovering. Wait for it to finish.'); }
   else if (a.startsWith('view:')) { S.view = a.slice(5); renderView(); }
-  else if (a === 'reload') { if (S.file) openFile(S.file); }
+  else if (a === 'reload') { if (S.file) reloadTab(); }
+  else if (a === 'cancel-tab') { for (const [id, j] of jobs) if (j.tab === S) cancelJob(id); }
+  else if (a === 'rerun-view') renderView();
+  else if (a === 'log') toggleLog();
   else if (a === 'settings') openSettings();
   else if (a === 'settings-close') $('#settings').hidden = true;
   else if (a === 'automatic') { $('#auto').hidden = false; renderAuto(); }
   else if (a === 'auto-close') { if (!A.running) $('#auto').hidden = true; else toast('Stop the run first, or let it finish.'); }
   else if (a === 'about') toast(`rekit ${esc($('#version').textContent)}: a small reverse-engineering toolkit for your own programs. MIT licensed.`);
+}
+
+function openMany(p) {
+  const list = (Array.isArray(p) ? p : p ? [p] : []).filter(Boolean);
+  // Open them all as tabs; show the first new one.
+  let first = null;
+  for (const path of list) {
+    if (tabs.some((t) => t.file === path)) { first = first || tabs.find((t) => t.file === path); continue; }
+    const st = blank(); st.file = path; tabs.push(st); first = first || st;
+  }
+  if (first) activate(first);
+}
+
+// ------------------------------------------------------------ log panel
+function showLog() {
+  $('#logpanel').classList.remove('collapsed');
+  $('#log-toggle').setAttribute('aria-expanded', 'true');
+  store.set('logOpen', true);
+}
+function toggleLog() {
+  const p = $('#logpanel');
+  const open = p.classList.toggle('collapsed') === false;
+  $('#log-toggle').setAttribute('aria-expanded', String(open));
+  store.set('logOpen', open);
+  if (open) $('#log').scrollTop = $('#log').scrollHeight;
+}
+function wireLog() {
+  const p = $('#logpanel');
+  p.style.setProperty('--log-h', store.get('logH', 150) + 'px');
+  if (!store.get('logOpen', true)) { p.classList.add('collapsed'); $('#log-toggle').setAttribute('aria-expanded', 'false'); }
+  $('#log-toggle').onclick = toggleLog;
+  $('#log-clear').onclick = () => { $('#log').innerHTML = ''; };
+  $('#log-cancel').onclick = () => { const id = +$('#log-cancel').dataset.job; if (id) cancelJob(id); };
+  // Drag the top edge to resize.
+  const grip = $('#log-grip');
+  grip.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    grip.setPointerCapture(e.pointerId);
+    const y0 = e.clientY, h0 = $('#log').getBoundingClientRect().height;
+    const move = (ev) => {
+      const h = Math.max(60, Math.min(window.innerHeight * 0.6, h0 + (y0 - ev.clientY)));
+      p.style.setProperty('--log-h', h + 'px');
+      if (p.classList.contains('collapsed')) showLog();
+    };
+    const up = () => {
+      grip.removeEventListener('pointermove', move);
+      grip.removeEventListener('pointerup', up);
+      store.set('logH', Math.round($('#log').getBoundingClientRect().height));
+    };
+    grip.addEventListener('pointermove', move);
+    grip.addEventListener('pointerup', up);
+  });
 }
 
 function closeMenus() { $$('.menu.open').forEach((m) => { m.classList.remove('open'); m.querySelector('.menu-btn').setAttribute('aria-expanded', 'false'); }); }
@@ -774,7 +1217,7 @@ function wire() {
     settings = { ghidra: $('#set-ghidra').value.trim(), ilspy: $('#set-ilspy').value.trim(), engine: $('#set-engine').value, updates: $('#set-updates').checked };
     store.set('settings', settings);
     $('#settings').hidden = true;
-    S.cache.clear();
+    tabs.forEach((t) => t.cache.clear());
     await loadTools();
     if (S.file) renderView();
     toast(tools?.ghidra || !settings.ghidra ? 'Settings saved.' : 'Saved, but that folder doesn\'t look like Ghidra: it needs support\\analyzeHeadless.bat inside.');
@@ -782,7 +1225,13 @@ function wire() {
 
   document.addEventListener('keydown', (e) => {
     const typing = /INPUT|TEXTAREA/.test(document.activeElement?.tagName);
-    if (e.ctrlKey && e.key.toLowerCase() === 'o') { e.preventDefault(); act('open'); }
+    const k = e.key.toLowerCase();
+    if (e.ctrlKey && k === 'o') { e.preventDefault(); act('open'); }
+    else if (e.ctrlKey && (k === 'w' || k === 'f4')) { e.preventDefault(); if (S.file) closeTab(S); }
+    else if (e.ctrlKey && k === 'tab') { e.preventDefault(); cycleTab(e.shiftKey ? -1 : 1); }
+    else if (e.ctrlKey && (k === 'pagedown' || k === 'pageup')) { e.preventDefault(); cycleTab(k === 'pagedown' ? 1 : -1); }
+    else if (e.ctrlKey && k === 'j') { e.preventDefault(); toggleLog(); }
+    else if (!typing && !e.ctrlKey && !e.altKey && S.file && S.view === 'cfg' && (k === 'b' || k === 'c')) setGraphMode(k === 'b' ? 'blocks' : 'calls');
     else if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#goto').focus(); $('#goto').select(); }
     else if (e.key === 'Escape') { closeMenus(); if (!$('#whatsnew').hidden) $('#whatsnew').hidden = true; else if (!$('#settings').hidden) $('#settings').hidden = true; else if (!$('#recover').hidden) act('recover-close'); else if (!$('#auto').hidden) act('auto-close'); }
     else if (!typing && S.file && ['1', '2', '3', '4'].includes(e.key)) { S.view = ['c', 'asm', 'cfg', 'hex'][+e.key - 1]; renderView(); }
@@ -807,14 +1256,23 @@ function wire() {
         if (!$('#auto').hidden) addAutoFiles(p.paths);
         else if (!$('#recover').hidden && !R.running) startRecover(p.paths[0]);
         else if (target.id === 'recover-drop') startRecover(p.paths[0]);
-        else openFile(p.paths[0]);
+        else openMany(p.paths);
       }
     });
   }
 }
 
 wire();
+wireLog();
 show('start');
 renderRecent();
 renderTabs();
 loadTools();
+// Files that were open last time come back as tabs; each loads when shown.
+(() => {
+  const saved = store.get('tabs', null);
+  if (!saved || !Array.isArray(saved.files) || !saved.files.length) return;
+  tabs = saved.files.filter((f) => typeof f === 'string').map((f) => { const st = blank(); st.file = f; return st; });
+  if (tabs.length) activate(tabs[Math.min(Math.max(0, saved.active | 0), tabs.length - 1)]);
+})();
+
