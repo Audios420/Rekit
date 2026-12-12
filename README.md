@@ -92,9 +92,17 @@ The installer adds **rekit** to the Start menu: a desktop window over the same e
 
 - **Start:** drop a program (or browse); recent files; which decompilers are installed.
 - **Workspace:** Functions / Imports / Strings on the left; Decompile, Disassembly, Graph
-  (basic blocks) and Hex in the middle; an inspector on the right to rename, comment, and
-  jump to callers and callees. Ctrl K goes to an address or name; 1–4 switch views.
-  Every step is logged as the rekit command it ran.
+  and Hex in the middle; an inspector on the right to rename, comment, and jump to callers
+  and callees. Ctrl K goes to an address or name; 1–4 switch views.
+- **Tabs:** open several files at once (Ctrl O takes more than one, or drop several on the
+  window). Each tab keeps its own view, selection and results; Ctrl Tab switches, Ctrl W
+  closes, and the tabs come back the next time you start rekit.
+- **Graph:** *Blocks* lays out the function's control flow as boxes and arrows (green taken,
+  red not taken, dashed loops back); *Calls* shows who calls the function and what it calls,
+  a few levels deep; click a box to go there. Drag to pan, Ctrl + wheel to zoom, 0 to fit.
+- **Log:** every step is logged as the rekit command it ran. Long runs (decompile, export,
+  Ghidra's first analysis) stream their progress into it live, with a timer and a Cancel
+  button that stops rekit and the tools it started. Ctrl J shows or hides it.
 - **Automatic:** drop many files, tick the steps, and get a report (and source projects)
   in `Documents\rekit\runs`.
 

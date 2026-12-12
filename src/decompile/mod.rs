@@ -18,7 +18,7 @@ pub mod builtin;
 
 use crate::json::{self, Json};
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -301,8 +301,15 @@ pub fn run_logged(
         .spawn()
         .map_err(|e| format!("could not start {:?}: {e}", cmd.get_program()))?;
     let start = Instant::now();
+    let mut tail = progress().then(|| LogTail::new(log));
     loop {
+        if let Some(t) = tail.as_mut() {
+            t.echo();
+        }
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            if let Some(t) = tail.as_mut() {
+                t.echo();
+            }
             return Ok(status);
         }
         if start.elapsed() > timeout {
@@ -314,6 +321,56 @@ pub fn run_logged(
             ));
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Whether to report progress on stderr while long runs go on. The rekit window
+/// sets REKIT_PROGRESS=1 so its live log can show what Ghidra or the built-in
+/// decompiler is doing; on the command line the output stays as it was.
+pub fn progress() -> bool {
+    std::env::var_os("REKIT_PROGRESS").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Echoes the lines a tool appends to its log file to stderr, as they arrive.
+struct LogTail {
+    path: PathBuf,
+    pos: u64,
+    partial: Vec<u8>,
+}
+
+impl LogTail {
+    fn new(path: &Path) -> LogTail {
+        // Start at the end: earlier runs' lines are already in the file.
+        let pos = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        LogTail {
+            path: path.to_path_buf(),
+            pos,
+            partial: Vec::new(),
+        }
+    }
+
+    fn echo(&mut self) {
+        use std::io::{Seek, SeekFrom};
+        let Ok(mut f) = fs::File::open(&self.path) else {
+            return;
+        };
+        if f.seek(SeekFrom::Start(self.pos)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        let Ok(n) = f.take(1 << 20).read_to_end(&mut buf) else {
+            return;
+        };
+        self.pos += n as u64;
+        self.partial.extend_from_slice(&buf);
+        while let Some(i) = self.partial.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.partial.drain(..=i).collect();
+            let text = String::from_utf8_lossy(&line);
+            let text = text.trim_end();
+            if !text.is_empty() {
+                eprintln!("{text}");
+            }
+        }
     }
 }
 
@@ -338,8 +395,15 @@ impl Ghidra {
         self.dir.join(format!("{PROJECT}.gpr"))
     }
 
+    /// Present while an import runs; left behind if it was stopped part way.
+    fn importing_marker(&self) -> PathBuf {
+        self.dir.join("importing")
+    }
+
+    /// A finished import. One that was cancelled or killed part way (the window's
+    /// Cancel button) leaves its marker, so the next run imports again.
     pub fn is_imported(&self) -> bool {
-        self.project_file().is_file()
+        self.project_file().is_file() && !self.importing_marker().exists()
     }
 
     /// Delete the cached project (after the binary or analysis options changed).
@@ -355,6 +419,8 @@ impl Ghidra {
     pub fn import(&self) -> Result<(), String> {
         fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
         let log = self.dir.join("import.log");
+        let marker = self.importing_marker();
+        fs::write(&marker, b"").map_err(|e| format!("{}: {e}", marker.display()))?;
         let mut cmd = Command::new(&self.headless);
         cmd.arg(&self.dir)
             .arg(PROJECT)
@@ -364,6 +430,9 @@ impl Ghidra {
             .arg("-analysisTimeoutPerFile")
             .arg(self.timeout.as_secs().to_string());
         let status = run_logged(&mut cmd, &log, self.timeout + Duration::from_secs(120))?;
+        if status.success() {
+            let _ = fs::remove_file(&marker);
+        }
         if !status.success() || !self.is_imported() {
             return Err(format!(
                 "Ghidra import failed ({status}). Last log lines:\n{}",
@@ -553,6 +622,42 @@ mod tests {
         );
         assert!(r.unwrap_err().contains("timed out"));
         assert!(start.elapsed() < Duration::from_secs(5));
+        fs::remove_file(&log).ok();
+    }
+
+    #[test]
+    fn stopped_import_is_not_reused() {
+        let dir = std::env::temp_dir().join(format!("rekit-marker-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let g = Ghidra {
+            headless: PathBuf::from("analyzeHeadless"),
+            dir: dir.clone(),
+            file: PathBuf::from("game.exe"),
+            timeout: Duration::from_secs(1),
+        };
+        fs::write(g.project_file(), b"").unwrap();
+        assert!(g.is_imported(), "a v0.9 cache (no marker) still counts");
+        fs::write(g.importing_marker(), b"").unwrap();
+        assert!(
+            !g.is_imported(),
+            "an import that was cancelled part way is redone"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn log_tail_echoes_only_new_whole_lines() {
+        let log = std::env::temp_dir().join(format!("rekit-tail-{}.log", std::process::id()));
+        fs::write(&log, "old line\n").unwrap();
+        let mut t = LogTail::new(&log);
+        let mut f = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        write!(f, "INFO one\nINFO tw").unwrap();
+        t.echo();
+        assert_eq!(t.pos, fs::metadata(&log).unwrap().len());
+        assert_eq!(t.partial, b"INFO tw");
+        write!(f, "o\n").unwrap();
+        t.echo();
+        assert!(t.partial.is_empty());
         fs::remove_file(&log).ok();
     }
 }

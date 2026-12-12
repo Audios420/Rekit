@@ -70,7 +70,9 @@
 - [x] Decompile / Disassembly / Graph / Hex views, inspector with rename and comment, callers and callees, go-to
 - [x] Automatic runs with per-file results and a summary.md; Settings for Ghidra and ilspycmd
 - [x] Installed with a Start menu entry; runs the bundled rekit CLI for every step
-- [ ] Next: graph layout with real edges, tabs for several open files, live log of long Ghidra runs
+- [x] Graph view with real edges: laid-out flow graph (blocks) and call graph, pan/zoom
+- [x] Tabs for several open files, restored on the next start
+- [x] Live log of long runs (decompile, export, Ghidra analysis) with Cancel; `REKIT_PROGRESS=1` makes rekit report progress
 
 ## v0.9: built-in decompiler (done)
 - [x] Ghidra's C++ decompiler engine compiled into `rekit-decomp` (engine/): no Java, no Ghidra install
