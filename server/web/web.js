@@ -299,6 +299,7 @@
       upd = { state: 'failed', message: String(e), set_up: true };
     }
     renderUpdates();
+    showUpdateBar();
     clearTimeout(updTimer);
     const open = !document.getElementById('settings')?.hidden;
     const busy = upd && (upd.pending || upd.state === 'checking' || upd.state === 'updating');
@@ -312,6 +313,32 @@
     clearTimeout(updTimer);
     updTimer = setTimeout(refreshUpdates, 1500);
   }
+
+  // A bar under the menu when the server has a newer version ready.
+  function showUpdateBar() {
+    const bar = document.getElementById('update-bar');
+    if (!bar) return;
+    if (!upd || upd.state !== 'available' || sessionStorage.getItem('rekit-web-upd-hide') === (upd.latest || '1')) { if (bar.dataset.web) bar.hidden = true; return; }
+    bar.dataset.web = '1';
+    bar.innerHTML = '<b>A newer version of Rekit is ready on your server.</b><div class="grow"></div>'
+      + '<button class="primary sm" id="web-bar-go">Update now</button><button class="link small" id="web-bar-hide">Not now</button>';
+    bar.hidden = false;
+    document.getElementById('web-bar-go').onclick = () => { bar.hidden = true; openUpdates(); askUpdater('update'); };
+    document.getElementById('web-bar-hide').onclick = () => { sessionStorage.setItem('rekit-web-upd-hide', upd.latest || '1'); bar.hidden = true; };
+  }
+
+  // Settings, scrolled to Updates.
+  function openUpdates() {
+    if (typeof act === 'function') act('settings');
+    const t = document.getElementById('web-upd-text');
+    if (t) t.closest('.field')?.scrollIntoView({ block: 'center' });
+  }
+
+  // Help › Check for updates (onboard.js hands it over on the web).
+  window.rekitWebCheckUpdates = () => {
+    openUpdates();
+    if (!upd || upd.set_up !== false) askUpdater('check');
+  };
 
   function wireUpdates() {
     const settings = document.getElementById('settings');
