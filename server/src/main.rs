@@ -20,6 +20,7 @@ mod auth;
 mod files;
 mod keys;
 mod run;
+mod updates;
 
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, State};
@@ -192,6 +193,11 @@ async fn invoke(
             keys::clear(&app)?;
             ok(Value::Null)
         }
+        "update_status" => ok(updates::status(&app)),
+        "update_request" => {
+            updates::request(&app, &text("action").unwrap_or_default())?;
+            ok(json!(updates::status(&app)))
+        }
         "ai_explain" => {
             let key = keys::get(&app).ok_or("No API key yet. Add one in Settings › AI.")?;
             let context: ai_core::FnContext =
@@ -252,6 +258,8 @@ Settings (environment variables):
   REKIT_INSECURE_COOKIE=1  allow sign-in over plain http (testing only)
   REKIT_NO_AUTH=1       no password; only allowed on a 127.0.0.1 address
   ANTHROPIC_API_KEY     Explain's key, if not saved in Settings
+  REKIT_UPDATES_DIR     read-only folder with update.sh's status.json (Settings › Updates)
+  REKIT_UPDATES_INBOX   folder where the site drops check/update requests for update.sh
 
 Put HTTPS in front of it (the Docker setup uses Caddy): see server/README.md.";
 

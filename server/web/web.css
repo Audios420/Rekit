@@ -7,3 +7,6 @@
 .web-card .dialog-body { gap: 12px; padding: 22px; }
 .login-wrap { align-items: center; }
 .login-wrap .brand { display: flex; align-items: center; gap: 8px; font-size: 16px; }
+.web-upd { gap: 8px; }
+.web-upd p { margin: 0; }
+.spinner.tiny { vertical-align: -2px; }

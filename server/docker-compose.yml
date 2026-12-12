@@ -16,8 +16,14 @@ services:
       REKIT_MAX_UPLOAD_MB: ${REKIT_MAX_UPLOAD_MB:-2048}
       REKIT_MAX_JOBS: ${REKIT_MAX_JOBS:-2}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # Updates (update.sh, run by systemd on the server): the site reads the status
+      # and can only drop a "check"/"update" request in the inbox. It never touches Docker.
+      REKIT_UPDATES_DIR: /updates
+      REKIT_UPDATES_INBOX: /updates-inbox
     volumes:
       - rekit-data:/data
+      - ./updates:/updates:ro
+      - ./updates/inbox:/updates-inbox
     # Not published to the internet: only Caddy reaches it.
     expose:
       - "8080"
