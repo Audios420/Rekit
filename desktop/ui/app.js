@@ -18,7 +18,8 @@ const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem('rekit.' + k)) ?? d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem('rekit.' + k, JSON.stringify(v)); } catch { /* private mode */ } },
 };
-let settings = store.get('settings', { ghidra: '', ilspy: '', engine: '' });
+// updates: check GitHub once a day for a newer release (notify only; see onboard.js).
+let settings = store.get('settings', { ghidra: '', ilspy: '', engine: '', updates: true });
 const toolArgs = () => [...(settings.ghidra ? ['--ghidra', settings.ghidra] : []), ...(settings.ilspy ? ['--ilspy', settings.ilspy] : [])];
 // Which decompiler for native code: '' = rekit decides (Ghidra if installed, else built-in).
 const nativeArgs = () => [...toolArgs(), ...(settings.engine ? ['--with', settings.engine] : [])];
@@ -188,6 +189,7 @@ async function openFile(path) {
   renderSide();
   const first = S.byName.get('main') || S.byName.get('WinMain') || containing(S.info.entry) || S.functions[0];
   if (first) select(first.addr); else renderView();
+  window.dispatchEvent(new CustomEvent('rekit:file-opened', { detail: { path } }));
 }
 
 function indexFunctions() {
@@ -706,6 +708,7 @@ function openSettings() {
   $('#set-ilspy').value = settings.ilspy || '';
   $('#set-engine').value = settings.engine || '';
   $('#set-found').textContent = tools ? `Using rekit at ${tools.rekit}. ${tools.engine ? 'Built-in decompiler ready.' : 'Built-in decompiler not found.'} ${tools.ghidra ? 'Ghidra found at ' + tools.ghidra + '.' : 'Ghidra not installed (optional).'} ${tools.ilspy ? 'ilspycmd at ' + tools.ilspy + '.' : ''}` : '';
+  fillUpdateSettings();
   $('#settings').hidden = false;
   $('#set-ghidra').focus();
 }
@@ -713,6 +716,7 @@ function openSettings() {
 // ------------------------------------------------------------ actions, menus, keys
 async function act(a) {
   closeMenus();
+  if (onboardAct(a)) return; // updates and the tour (onboard.js)
   if (a === 'open') { const p = await browse(false); if (p) openFile(p); }
   else if (a === 'close') { S = blank(); show('start'); renderRecent(); updateNotesStatus(); }
   else if (a === 'export') exportSource();
@@ -767,7 +771,7 @@ function wire() {
   $('#set-ghidra-browse').onclick = async () => { if (!T) return; const d = await T.dialog.open({ directory: true, title: 'Ghidra folder (the one holding support\\analyzeHeadless.bat)' }); if (d) $('#set-ghidra').value = d; };
   $('#set-ilspy-browse').onclick = async () => { if (!T) return; const p = await T.dialog.open({ title: 'ilspycmd.exe' }); if (p) $('#set-ilspy').value = p; };
   $('#set-save').onclick = async () => {
-    settings = { ghidra: $('#set-ghidra').value.trim(), ilspy: $('#set-ilspy').value.trim(), engine: $('#set-engine').value };
+    settings = { ghidra: $('#set-ghidra').value.trim(), ilspy: $('#set-ilspy').value.trim(), engine: $('#set-engine').value, updates: $('#set-updates').checked };
     store.set('settings', settings);
     $('#settings').hidden = true;
     S.cache.clear();
@@ -780,7 +784,7 @@ function wire() {
     const typing = /INPUT|TEXTAREA/.test(document.activeElement?.tagName);
     if (e.ctrlKey && e.key.toLowerCase() === 'o') { e.preventDefault(); act('open'); }
     else if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#goto').focus(); $('#goto').select(); }
-    else if (e.key === 'Escape') { closeMenus(); if (!$('#settings').hidden) $('#settings').hidden = true; else if (!$('#recover').hidden) act('recover-close'); else if (!$('#auto').hidden) act('auto-close'); }
+    else if (e.key === 'Escape') { closeMenus(); if (!$('#whatsnew').hidden) $('#whatsnew').hidden = true; else if (!$('#settings').hidden) $('#settings').hidden = true; else if (!$('#recover').hidden) act('recover-close'); else if (!$('#auto').hidden) act('auto-close'); }
     else if (!typing && S.file && ['1', '2', '3', '4'].includes(e.key)) { S.view = ['c', 'asm', 'cfg', 'hex'][+e.key - 1]; renderView(); }
   });
 

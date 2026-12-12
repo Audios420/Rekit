@@ -43,22 +43,27 @@
         </div>
       </div>
       <div class="menu">
-        <button class="menu-btn" data-act="automatic">Automatic</button>
+        <button class="menu-btn" data-act="automatic" data-tour="automatic">Automatic</button>
       </div>
       <div class="menu">
         <button class="menu-btn" aria-haspopup="true" aria-expanded="false">Help</button>
         <div class="menu-list" role="menu">
+          <button role="menuitem" data-act="tour">Getting-started tour</button>
+          <button role="menuitem" data-act="updates-check">Check for updates…</button>
           <button role="menuitem" data-act="about">About rekit</button>
         </div>
       </div>
     </nav>
     <div class="grow"></div>
-    <label class="goto">
+    <label class="goto" data-tour="goto">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
       <input id="goto" aria-label="Go to address or name" placeholder="Go to address, function…" autocomplete="off" spellcheck="false">
       <span class="kbd">Ctrl K</span>
     </label>
   </header>
+
+  <!-- a newer release is out (notify only: rekit never downloads or installs anything) -->
+  <div id="update-bar" class="update-bar" role="status" hidden></div>
 
   <!-- START -->
   <section id="start" class="screen">
@@ -69,7 +74,7 @@
       </div>
       <div class="start-row">
         <div class="drops">
-          <button id="drop" class="dropzone">
+          <button id="drop" class="dropzone" data-tour="drop">
             <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#4c9dff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4"/><path d="M7 9l5-5 5 5"/><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>
             <span class="drop-title">Open to take apart</span>
             <span class="muted">Drop a file here, or click to browse. Functions, strings, decompile, hex.</span>
@@ -86,7 +91,7 @@
           <div id="recent-list"></div>
         </div>
       </div>
-      <div class="tool-cards" id="tool-cards"></div>
+      <div class="tool-cards" id="tool-cards" data-tour="tools"></div>
     </div>
   </section>
 
@@ -100,10 +105,10 @@
       <div class="grow"></div>
       <button class="link" data-act="open">Open another file</button>
       <button class="secondary" data-act="recover-open">Recover source</button>
-      <button class="primary" data-act="export">Export source</button>
+      <button class="primary" data-act="export" data-tour="export">Export source</button>
     </div>
     <div class="panes">
-      <aside class="nav" aria-label="Navigator">
+      <aside class="nav" aria-label="Navigator" data-tour="nav">
         <div class="tabs" role="tablist" aria-label="Navigator lists">
           <button role="tab" data-side="functions">Functions</button>
           <button role="tab" data-side="imports">Imports</button>
@@ -115,7 +120,7 @@
 
       <main class="center">
         <div class="viewbar">
-          <div class="tabs" role="tablist" aria-label="Views">
+          <div class="tabs" role="tablist" aria-label="Views" data-tour="views">
             <button role="tab" data-view="c">Decompile</button>
             <button role="tab" data-view="asm">Disassembly</button>
             <button role="tab" data-view="cfg">Graph</button>
@@ -131,7 +136,7 @@
         </div>
       </main>
 
-      <aside class="inspector" aria-label="Inspector">
+      <aside class="inspector" aria-label="Inspector" data-tour="inspector">
         <section class="stack">
           <h2 class="label">FUNCTION</h2>
           <label class="field">Name<input id="in-name" class="mono" autocomplete="off" spellcheck="false"></label>
@@ -245,6 +250,10 @@
       <label class="field">ilspycmd (for .NET), if it isn't on PATH
         <span class="row2"><input id="set-ilspy" class="mono" placeholder="found automatically" spellcheck="false"><button class="secondary" id="set-ilspy-browse">Browse…</button></span>
       </label>
+      <div class="field">Updates
+        <span class="row2 updates-row"><label class="check"><input type="checkbox" id="set-updates"> Check GitHub for a new version once a day</label><button class="secondary" id="set-check-now">Check now</button></span>
+        <span class="muted small" id="set-updates-note">Only asks GitHub which release is newest; no files or data are sent. rekit tells you about a new version and links to it, and never installs anything by itself.</span>
+      </div>
       <p class="muted small" id="set-found"></p>
     </div>
     <div class="dialog-foot">
@@ -254,7 +263,44 @@
   </div>
 </div>
 
+<!-- WHAT'S NEW (release notes of a newer version) -->
+<div id="whatsnew" class="overlay" hidden>
+  <div class="dialog narrow" role="dialog" aria-modal="true" aria-labelledby="wn-title">
+    <div class="dialog-head">
+      <h1 id="wn-title">What's new</h1>
+      <div class="grow"></div>
+      <button class="icon-btn" data-act="whatsnew-close" aria-label="Close">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="dialog-body column"><div id="wn-notes" class="release-notes"></div></div>
+    <div class="dialog-foot">
+      <span class="muted small" id="wn-foot"></span>
+      <div class="grow"></div>
+      <button class="secondary" data-act="whatsnew-close">Close</button>
+      <button class="primary" data-act="update-open">Open download page</button>
+    </div>
+  </div>
+</div>
+
+<!-- GETTING-STARTED TOUR -->
+<div id="tour" class="tour" hidden>
+  <div class="tour-hole" id="tour-hole"></div>
+  <div class="tour-card" id="tour-card" role="dialog" aria-modal="true" aria-labelledby="tour-title" aria-describedby="tour-body">
+    <div class="muted small" id="tour-step"></div>
+    <h2 id="tour-title"></h2>
+    <p id="tour-body"></p>
+    <div class="tour-foot">
+      <button class="link" id="tour-skip">Skip tour</button>
+      <div class="grow"></div>
+      <button class="secondary" id="tour-back">Back</button>
+      <button class="primary" id="tour-next">Next</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast" hidden></div>
 <script src="app.js"></script>
+<script src="onboard.js"></script>
 </body>
 </html>
