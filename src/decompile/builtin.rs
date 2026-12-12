@@ -239,9 +239,31 @@ pub fn decompile(engine: &Engine, input: &Input, timeout: Duration) -> Result<Re
         .map_err(|e| format!("could not start {}: {e}", engine.exe.display()))?;
     let mut so = child.stdout.take().unwrap();
     let mut se = child.stderr.take().unwrap();
+    let report = super::progress();
+    let total = input.todo.len();
     let t_out = std::thread::spawn(move || {
+        if !report {
+            let mut s = String::new();
+            let _ = so.read_to_string(&mut s);
+            return s;
+        }
+        // Count functions as the engine finishes them, for the window's live log.
         let mut s = String::new();
-        let _ = so.read_to_string(&mut s);
+        let mut done = 0usize;
+        let mut last = Instant::now();
+        let mut r = std::io::BufReader::new(so);
+        let mut line = Vec::new();
+        while std::io::BufRead::read_until(&mut r, b'\n', &mut line).unwrap_or(0) > 0 {
+            if line.starts_with(b"@@END") || line.starts_with(b"@@ERROR ") {
+                done += 1;
+                if done == total || last.elapsed() >= Duration::from_millis(250) {
+                    eprintln!("decompiled {done} of {total} functions");
+                    last = Instant::now();
+                }
+            }
+            s.push_str(&String::from_utf8_lossy(&line));
+            line.clear();
+        }
         s
     });
     let t_err = std::thread::spawn(move || {

@@ -23,7 +23,7 @@
           <button role="menuitem" data-act="open">Open…<span class="kbd">Ctrl O</span></button>
           <button role="menuitem" data-act="recover">Recover source…</button>
           <button role="menuitem" data-act="export" data-needs-file>Export source…</button>
-          <button role="menuitem" data-act="close" data-needs-file>Close file</button>
+          <button role="menuitem" data-act="close" data-needs-file>Close tab<span class="kbd">Ctrl W</span></button>
         </div>
       </div>
       <div class="menu">
@@ -33,6 +33,9 @@
           <button role="menuitem" data-act="view:asm" data-needs-file>Disassembly<span class="kbd">2</span></button>
           <button role="menuitem" data-act="view:cfg" data-needs-file>Graph<span class="kbd">3</span></button>
           <button role="menuitem" data-act="view:hex" data-needs-file>Hex<span class="kbd">4</span></button>
+          <button role="menuitem" data-act="view:blocks" data-needs-file>Flow graph (blocks)<span class="kbd">B</span></button>
+          <button role="menuitem" data-act="view:calls" data-needs-file>Call graph<span class="kbd">C</span></button>
+          <button role="menuitem" data-act="log">Show or hide log<span class="kbd">Ctrl J</span></button>
         </div>
       </div>
       <div class="menu">
@@ -97,13 +100,14 @@
 
   <!-- WORKSPACE -->
   <section id="work" class="screen" hidden>
+    <div class="filetabs" id="filetabs" role="tablist" aria-label="Open files"></div>
     <div class="filestrip">
       <span class="mono strong" id="ws-name"></span>
       <span class="chip chip-blue" id="ws-format"></span>
       <span class="chip" id="ws-kind"></span>
       <span class="mono muted small" id="ws-facts"></span>
       <div class="grow"></div>
-      <button class="link" data-act="open">Open another file</button>
+      <button class="link" data-act="open">Open another file…</button>
       <button class="secondary" data-act="recover-open">Recover source</button>
       <button class="primary" data-act="export" data-tour="export">Export source</button>
     </div>
@@ -130,9 +134,16 @@
           <span class="mono muted small" id="view-title"></span>
         </div>
         <div id="view" class="view"></div>
-        <div class="log">
-          <div class="label">LOG</div>
-          <div id="log" class="mono log-lines"></div>
+        <div class="log" id="logpanel">
+          <div class="log-grip" id="log-grip" title="Drag to resize"></div>
+          <div class="log-head">
+            <button class="log-toggle" id="log-toggle" aria-expanded="true" aria-controls="log" title="Show or hide the log (Ctrl J)"><span class="chev">▾</span><span class="label">LOG</span></button>
+            <div class="job" id="job" aria-live="polite"></div>
+            <div class="grow"></div>
+            <button class="secondary sm" id="log-cancel" hidden>Cancel</button>
+            <button class="link small" id="log-clear">Clear</button>
+          </div>
+          <div id="log" class="mono log-lines" role="log"></div>
         </div>
       </main>
 
@@ -352,6 +363,7 @@
 </div>
 
 <div id="toast" class="toast" hidden></div>
+<script src="graph.js"></script>
 <script src="app.js"></script>
 <script src="onboard.js"></script>
 </body>
