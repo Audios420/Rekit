@@ -1,0 +1,217 @@
+//! rekit desktop: a window over the rekit engine.
+//!
+//! The screens (ui/) are plain HTML/CSS/JS. Every analysis runs the rekit
+//! command-line program (installed next to this one) with `--json`, so the
+//! window shows exactly what `rekit` prints, and the engine stays a single,
+//! tested program. Only rekit's own analysis commands can be run.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// rekit commands the window may run. Nothing else is reachable from the UI.
+const ALLOWED: &[&str] = &[
+    "version", "info", "sections", "imports", "symbols", "strings", "functions", "disasm", "xrefs",
+    "callgraph", "cfg", "hexdump", "decompile", "rename", "comment", "notes", "export",
+];
+
+#[derive(Serialize)]
+struct Output {
+    ok: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn exe_name(stem: &str) -> String {
+    if cfg!(windows) {
+        format!("{stem}.exe")
+    } else {
+        stem.to_string()
+    }
+}
+
+/// The rekit program: $REKIT_BIN, next to this app, a dev build, or PATH.
+fn rekit_exe() -> PathBuf {
+    if let Ok(p) = std::env::var("REKIT_BIN") {
+        return p.into();
+    }
+    let name = exe_name("rekit");
+    if let Ok(me) = std::env::current_exe() {
+        if let Some(dir) = me.parent() {
+            let candidates = [
+                dir.join(&name),
+                // desktop/target/release/rekit-desktop.exe -> target/release/rekit.exe
+                dir.join("../../../target/release").join(&name),
+                dir.join("../../../target/debug").join(&name),
+            ];
+            for c in candidates {
+                if c.is_file() {
+                    return c;
+                }
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn quiet(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashing up
+    }
+    let _ = cmd;
+}
+
+/// Run `rekit <args>`; off the UI thread, so the window stays responsive.
+#[tauri::command]
+async fn rekit(args: Vec<String>) -> Result<Output, String> {
+    let first = args.first().ok_or("no command given")?;
+    if !ALLOWED.contains(&first.as_str()) {
+        return Err(format!("'{first}' is not a command the window may run"));
+    }
+    let exe = rekit_exe();
+    let shown = exe.display().to_string();
+    let out = tauri::async_runtime::spawn_blocking(move || {
+        let mut c = Command::new(&exe);
+        c.args(&args).stdin(Stdio::null());
+        quiet(&mut c);
+        c.output()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("could not run {shown}: {e}"))?;
+    Ok(Output {
+        ok: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+fn home() -> PathBuf {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Documents\rekit\runs (created), where Automatic writes its results.
+fn runs_root() -> PathBuf {
+    home().join("Documents").join("rekit").join("runs")
+}
+
+/// A new folder for one Automatic run: runs\<stamp>.
+#[tauri::command]
+fn new_run_dir(stamp: String) -> Result<String, String> {
+    if stamp.is_empty() || !stamp.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("bad run name".into());
+    }
+    let dir = runs_root().join(stamp);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(dir.display().to_string())
+}
+
+/// Write a report file, only inside the runs folder.
+#[tauri::command]
+fn write_report(path: String, text: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    let root = runs_root().canonicalize().map_err(|e| e.to_string())?;
+    let parent = p
+        .parent()
+        .ok_or("no folder")?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if !parent.starts_with(&root) || p.extension().and_then(|e| e.to_str()) != Some("md") {
+        return Err("reports go in the runs folder, as .md".into());
+    }
+    std::fs::write(p, text).map_err(|e| e.to_string())
+}
+
+/// Show a folder in Explorer / Finder / the file manager.
+#[tauri::command]
+fn open_folder(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if !p.is_dir() {
+        return Err(format!("{path} is not a folder"));
+    }
+    let prog = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    Command::new(prog).arg(p).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct Tools {
+    rekit: String,
+    rekit_found: bool,
+    /// rekit's built-in decompiler (rekit-decomp + specs next to rekit).
+    engine: bool,
+    ghidra: Option<String>,
+    ilspy: Option<String>,
+    runs: String,
+}
+
+fn on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        for ext in if cfg!(windows) { &["", ".exe", ".cmd", ".bat"][..] } else { &[""][..] } {
+            let p = dir.join(format!("{name}{ext}"));
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn ghidra_ok(dir: &Path) -> bool {
+    let s = dir.join("support");
+    s.join("analyzeHeadless").is_file() || s.join("analyzeHeadless.bat").is_file()
+}
+
+/// What's installed: rekit itself, Ghidra (native decompile), ilspycmd (.NET).
+#[tauri::command]
+fn find_tools(ghidra: Option<String>) -> Tools {
+    let exe = rekit_exe();
+    let found = exe.is_file() || on_path("rekit").is_some();
+    let ghidra = ghidra
+        .filter(|g| !g.is_empty())
+        .or_else(|| std::env::var("GHIDRA_INSTALL_DIR").ok())
+        .filter(|g| ghidra_ok(Path::new(g)));
+    let ilspy = on_path("ilspycmd")
+        .or_else(|| {
+            let p = home().join(".dotnet").join("tools").join(exe_name("ilspycmd"));
+            p.is_file().then_some(p)
+        })
+        .map(|p| p.display().to_string());
+    // Where rekit looks for it: next to rekit (installed), or engine/ (a source build).
+    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    let has = |exe_dir: PathBuf, specs: PathBuf| {
+        exe_dir.join(exe_name("rekit-decomp")).is_file()
+            && specs.join("Ghidra/Processors/x86/data/languages/x86.ldefs").is_file()
+    };
+    let engine = std::env::var_os("REKIT_DECOMP").is_some()
+        || has(dir.clone(), dir.join("specs"))
+        || has(dir.join("../../engine/target/release"), dir.join("../../engine/specs"));
+    Tools {
+        rekit: exe.display().to_string(),
+        rekit_found: found,
+        engine,
+        ghidra,
+        ilspy,
+        runs: runs_root().display().to_string(),
+    }
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![rekit, new_run_dir, write_report, open_folder, find_tools])
+        .run(tauri::generate_context!())
+        .expect("rekit's window could not start");
+}

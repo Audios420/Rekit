@@ -1,0 +1,26 @@
+[package]
+name = "rekit"
+version = "0.9.0"
+edition = "2021"
+description = "A small reverse engineering toolkit: inspect, extract strings from, and disassemble executables"
+license = "MIT"
+
+[lib]
+name = "rekit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rekit"
+path = "src/main.rs"
+
+[features]
+default = []
+# x86 / x86-64 disassembly. Pure Rust, no C toolchain needed.
+disasm = ["dep:iced-x86"]
+
+[dependencies]
+iced-x86 = { version = "1.21", optional = true, default-features = false, features = ["std", "decoder", "instr_info", "nasm", "intel"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

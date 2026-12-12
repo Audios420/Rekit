@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rekit automatic analysis</title>
+<meta name="claude:search" content="A test version of the rekit reverse engineering app's Automatic mode. Open the Analyze menu, choose Automatic, drop executable files into the popup, and watch each one get analyzed step by step in the browser: format, sections, imports, strings and SHA-256. Dark desktop-app look, like a code tool or IDE batch runner.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f4f6f9,#0d1117);--bar:light-dark(#ffffff,#0a0e13);--panel:light-dark(#ffffff,#151b23);--well:light-dark(#f7f9fb,#0d1117);--line:light-dark(#d9dee5,#222a35);--line2:light-dark(#c4ccd6,#2a323d);--ink:light-dark(#141a22,#e6edf3);--soft:light-dark(#4b5563,#a3aeba);--faint:light-dark(#6b7280,#7d8896);--acc:light-dark(#0b6fb0,#5cc8ff);--acc-ink:light-dark(#ffffff,#0d1117);--acc-bg:light-dark(#e6f2fb,#10222e);--acc-line:light-dark(#9cc9ea,#1f4257);--warn:light-dark(#8a4b00,#f2c77a);--warn-bg:light-dark(#fff4e2,#2a2111);--warn-line:light-dark(#e3b46a,#f2b252);--bad:light-dark(#b42318,#ff9a7a)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+.mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+button,select,input{font:inherit}
+button:focus-visible,select:focus-visible,a:focus-visible,label:focus-within{outline:2px solid var(--acc);outline-offset:2px}
+.scroll{overflow-x:auto}
+[hidden]{display:none!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+header{display:flex;flex-wrap:wrap;align-items:center;gap:12px 16px;padding:10px 20px;background:var(--bar);border-bottom:1px solid var(--line);position:relative;z-index:3}
+.logo{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px}
+.menuwrap{position:relative}
+.btn{min-height:44px;padding:0 16px;border-radius:8px;border:1px solid var(--line2);background:var(--panel);color:var(--ink);cursor:pointer;font-size:15px;font-weight:500;display:inline-flex;align-items:center;gap:8px}
+.btn.primary{background:var(--acc);border-color:var(--acc);color:var(--acc-ink);font-weight:600}
+.btn.primary:disabled{opacity:.45;cursor:not-allowed}
+.btn.ghost{background:transparent}
+#menu{position:absolute;top:50px;left:0;width:310px;background:var(--panel);border:1px solid var(--line2);border-radius:10px;padding:6px;box-shadow:0 14px 36px rgba(0,0,0,.35)}
+#menu[hidden]{display:none}
+.mi{display:flex;width:100%;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;padding:10px 12px;border:0;border-radius:6px;background:transparent;color:var(--ink);cursor:pointer;font-size:15px}
+.mi:hover,.mi:focus-visible{background:var(--acc-bg)}
+.mi small{color:var(--soft);font-size:13px}
+.mi.feature{background:var(--acc-bg)}
+.mi.feature b{color:var(--acc)}
+.sep{height:1px;background:var(--line);margin:6px 4px}
+.tag{margin-left:auto;font-size:13px;color:var(--soft)}
+</style>
+<header>
+  <div class="logo"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--acc)" aria-hidden="true"><path d="M4 6l5 5-5 5M11 16h7"/></svg>rekit</div>
+  <div class="menuwrap">
+    <button class="btn" id="menuBtn" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">Analyze <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2.5 4.5l3.5 3.5 3.5-3.5"/></svg></button>
+    <div id="menu" role="menu" hidden>
+      <button class="mi" role="menuitem" data-act="open">Open a file…<small>Explore one program in depth</small></button>
+      <button class="mi feature" role="menuitem" data-act="auto"><b>Automatic…</b><small>Drop in several files, rekit analyzes them all</small></button>
+      <div class="sep"></div>
+      <button class="mi" role="menuitem" data-act="runs">Past runs</button>
+    </div>
+  </div>
+  <span class="tag">Test build · runs entirely in your browser</span>
+</header>
+
+<style>
+main{max-width:1240px;margin:0 auto;padding:40px 20px 64px;display:flex;flex-direction:column;gap:24px}
+h1{margin:0;font-size:40px;line-height:1.05;font-weight:700;letter-spacing:-.01em}
+.lead{margin:0;color:var(--soft);max-width:68ch}
+.hero{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:28px;align-items:center}
+@media(max-width:860px){.hero{grid-template-columns:minmax(0,1fr)}}
+.start{background:var(--panel);border:2px dashed var(--acc-line);border-radius:16px;min-height:300px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:28px;text-align:center;cursor:pointer;color:var(--ink)}
+.start:hover{border-color:var(--acc)}
+.start b{font-size:20px}
+.steps{display:flex;flex-direction:column;gap:10px;margin:8px 0 0;padding:0;list-style:none}
+.steps li{display:flex;gap:12px;align-items:baseline;color:var(--soft)}
+.steps li span{flex:none;width:26px;height:26px;border-radius:50%;background:var(--acc-bg);color:var(--acc);font-weight:700;font-size:14px;display:inline-flex;align-items:center;justify-content:center}
+.note{font-size:13px;color:var(--faint)}
+</style>
+<main>
+  <section class="hero">
+    <div style="display:flex;flex-direction:column;gap:14px">
+      <h1>Analyze a batch of programs in one go</h1>
+      <p class="lead">This is rekit's Automatic mode. Drop in your old builds and each one goes through the same steps: what it is, how it's laid out, what it calls, and the text inside it.</p>
+      <ol class="steps">
+        <li><span>1</span>Open <b style="color:var(--ink)">Analyze ▾</b> at the top and choose <b style="color:var(--ink)">Automatic…</b></li>
+        <li><span>2</span>Drop files into the popup, or browse for them</li>
+        <li><span>3</span>Press Start and watch each file's steps finish</li>
+      </ol>
+      <p class="note">Your files stay on this device: nothing is uploaded. Function discovery and decompiling need the rekit program itself and are marked as such.</p>
+    </div>
+    <button class="start" id="heroDrop" type="button">
+      <svg width="48" height="48" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--acc)" aria-hidden="true"><path d="M18 24V8M11 14l7-7 7 7"/><path d="M6 23v6h24v-6"/></svg>
+      <b>Automatic…</b>
+      <span style="color:var(--soft)">Click to open the popup, or drop files here</span>
+    </button>
+  </section>
+
+  <section id="results" hidden></section>
+</main>
+
+<style>
+#overlay{position:fixed;inset:0;background:rgba(5,8,12,.66);z-index:10;display:flex;justify-content:center;align-items:flex-start;padding:48px 14px;overflow-y:auto}
+#overlay[hidden]{display:none}
+.dialog{width:100%;max-width:780px;background:var(--panel);border:1px solid var(--line2);border-radius:14px;box-shadow:0 24px 64px rgba(0,0,0,.45);display:flex;flex-direction:column}
+.dh{display:flex;align-items:center;gap:12px;padding:16px 20px;border-bottom:1px solid var(--line)}
+.dh h2{margin:0;font-size:19px}
+.x{margin-left:auto;width:44px;height:44px;border-radius:8px;border:1px solid var(--line2);background:transparent;color:var(--ink);cursor:pointer;font-size:18px}
+.db{padding:18px 20px;display:flex;flex-direction:column;gap:14px}
+.zone{border:2px dashed var(--acc-line);background:var(--well);border-radius:12px;padding:26px 16px;display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center}
+.zone.over{border-color:var(--acc);background:var(--acc-bg)}
+.zone[hidden]{display:none}
+.row{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+#queue{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px;max-height:360px;overflow-y:auto}
+.f{background:var(--well);border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.fh{display:flex;align-items:center;gap:10px}
+.dot{width:9px;height:9px;border-radius:50%;flex:none;background:var(--faint)}
+.fn{flex:1;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fs{font-size:13px;color:var(--soft)}
+.st{font-size:13px;color:var(--soft);text-align:right;min-width:9em}
+.rm{width:36px;height:36px;border:0;border-radius:6px;background:transparent;color:var(--soft);cursor:pointer;font-size:16px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{font:12px 'JetBrains Mono',monospace;padding:3px 9px;border-radius:999px;border:1px solid var(--line2);color:var(--faint)}
+.chip.ok{background:var(--acc-bg);border-color:var(--acc-line);color:var(--acc)}
+.chip.run{background:var(--warn-bg);border-color:var(--warn-line);color:var(--warn)}
+.chip.off{border-style:dashed}
+.chip.fail{border-color:var(--bad);color:var(--bad)}
+.opts{display:flex;flex-wrap:wrap;gap:12px 22px;align-items:center;font-size:15px;color:var(--soft)}
+.opts select{min-height:44px;font-size:16px;padding:0 10px;border-radius:8px;border:1px solid var(--line2);background:var(--well);color:var(--ink)}
+.opts label{display:flex;align-items:center;gap:8px;cursor:pointer}
+.opts input[type=checkbox]{width:20px;height:20px;accent-color:var(--acc)}
+.df{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:14px 20px;border-top:1px solid var(--line)}
+.df .note{flex:1 1 220px}
+.done{background:var(--acc-bg);border:1px solid var(--acc-line);border-radius:10px;padding:12px 14px;font-size:15px}
+.done[hidden]{display:none}
+</style>
+<div id="overlay" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">
+    <div class="dh">
+      <h2 id="dlgTitle">Automatic analysis</h2>
+      <span id="phase" class="fs">Add files to begin</span>
+      <button class="x" id="closeBtn" aria-label="Close">✕</button>
+    </div>
+    <div class="db">
+      <div class="zone" id="zone">
+        <svg width="38" height="38" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--acc)" aria-hidden="true"><path d="M18 24V8M11 14l7-7 7 7"/><path d="M6 23v6h24v-6"/></svg>
+        <b style="font-size:17px">Drop files here</b>
+        <span class="fs">.exe, .dll, Linux programs… rekit works out what each one is</span>
+        <div class="row" style="margin-top:4px">
+          <label class="btn ghost" style="cursor:pointer">Browse…<input type="file" id="pick" multiple hidden></label>
+          <button class="btn ghost" id="sampleBtn" type="button">Add sample file</button>
+        </div>
+      </div>
+      <ul id="queue"></ul>
+      <div class="opts" id="opts">
+        <label>Steps
+          <select id="preset">
+            <option value="standard">Standard: info → sections → imports → strings</option>
+            <option value="quick">Quick scan: info + strings</option>
+          </select>
+        </label>
+        <label><input type="checkbox" id="deep"> Also find functions and decompile (desktop rekit)</label>
+      </div>
+      <div class="done" id="doneBox" hidden></div>
+    </div>
+    <div class="df">
+      <span class="note" id="foot">Files are read on this device only. Files analyzed before are skipped.</span>
+      <button class="btn ghost" id="cancelBtn">Cancel</button>
+      <button class="btn primary" id="startBtn" disabled>Start analysis</button>
+    </div>
+  </div>
+</div>
+
+<style>
+#results{display:flex;flex-direction:column;gap:16px}
+#results h2{margin:0;font-size:26px}
+.sum{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.k{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.k b{display:block;font-size:30px;line-height:1.1}
+.k span{font-size:13px;color:var(--soft)}
+.files{display:grid;grid-template-columns:minmax(220px,300px) minmax(0,1fr);gap:16px;align-items:start}
+@media(max-width:760px){.files{grid-template-columns:minmax(0,1fr)}}
+.flist{display:flex;flex-direction:column;gap:6px}
+.fbtn{text-align:left;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer;display:flex;flex-direction:column;gap:2px;min-height:44px}
+.fbtn[aria-current=true]{border-color:var(--acc);background:var(--acc-bg)}
+.fbtn small{color:var(--soft);font-size:13px}
+.detail{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px;display:flex;flex-direction:column;gap:14px}
+.detail h3{margin:0;font-size:20px;overflow-wrap:anywhere}
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+.tab{min-height:40px;padding:0 14px;border-radius:8px;border:1px solid var(--line2);background:transparent;color:var(--soft);cursor:pointer;font-size:14px}
+.tab[aria-selected=true]{background:var(--acc);border-color:var(--acc);color:var(--acc-ink);font-weight:600}
+dl.kv{display:grid;grid-template-columns:9em minmax(0,1fr);gap:6px 14px;margin:0;font-size:15px}
+dl.kv dt{color:var(--soft)}dl.kv dd{margin:0;overflow-wrap:anywhere}
+.pills{display:flex;flex-wrap:wrap;gap:6px}
+.pill{font-size:13px;padding:4px 10px;border-radius:999px;background:var(--acc-bg);border:1px solid var(--acc-line);color:var(--acc)}
+.pill.w{background:var(--warn-bg);border-color:var(--warn-line);color:var(--warn)}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line)}
+th{font-size:12px;color:var(--soft);font-weight:600}
+.lst{margin:0;padding:0;list-style:none;font-size:13.5px;display:flex;flex-direction:column;gap:4px;max-height:420px;overflow:auto}
+.lst li{overflow-wrap:anywhere}
+.err{color:var(--bad)}
+</style>
+
+<script id="analyzer">
+/* ---- rekit-lite: a small PE/ELF reader, in the spirit of rekit's Rust parser.
+   Every read is bounds-checked; malformed files produce warnings, not crashes. ---- */
+const Rk = (() => {
+  class R {
+    constructor(buf, le = true) { this.b = new Uint8Array(buf); this.v = new DataView(this.b.buffer, this.b.byteOffset, this.b.byteLength); this.le = le; }
+    ok(o, n) { return Number.isFinite(o) && o >= 0 && o + n <= this.b.length; }
+    u8(o) { if (!this.ok(o, 1)) throw new Error('read past end @' + o); return this.b[o]; }
+    u16(o) { if (!this.ok(o, 2)) throw new Error('read past end @' + o); return this.v.getUint16(o, this.le); }
+    u32(o) { if (!this.ok(o, 4)) throw new Error('read past end @' + o); return this.v.getUint32(o, this.le); }
+    u64(o) { if (!this.ok(o, 8)) throw new Error('read past end @' + o); return this.v.getBigUint64(o, this.le); }
+    word(o, wide) { return wide ? Number(this.u64(o)) : this.u32(o); }
+    cstr(o, max = 256) { if (!this.ok(o, 1)) return ''; let s = ''; for (let i = 0; i < max && o + i < this.b.length; i++) { const c = this.b[o + i]; if (!c) break; s += String.fromCharCode(c); } return s; }
+  }
+  const hex = n => '0x' + Number(n).toString(16);
+
+  function detect(b) {
+    if (b[0] === 0x4d && b[1] === 0x5a) return 'PE';
+    if (b[0] === 0x7f && b[1] === 0x45 && b[2] === 0x4c && b[3] === 0x46) return 'ELF';
+    const m = (b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]) >>> 0;
+    if ([0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, 0xcafebabe].includes(m)) return 'Mach-O';
+    return null;
+  }
+
+  function pe(buf) {
+    const r = new R(buf), out = { format: 'PE', notes: [], warnings: [], sections: [], imports: [] };
+    const peo = r.u32(0x3c);
+    if (!r.ok(peo, 4) || r.u32(peo) !== 0x4550) throw new Error('no PE signature (DOS program?)');
+    const coff = peo + 4, machine = r.u16(coff), nsec = Math.min(r.u16(coff + 2), 96), optsz = r.u16(coff + 16), ch = r.u16(coff + 18);
+    out.arch = { 0x14c: 'x86', 0x8664: 'x86-64', 0x1c0: 'ARM', 0x1c4: 'ARM', 0xaa64: 'ARM64' }[machine] || hex(machine);
+    out.kind = ch & 0x2000 ? 'DLL' : 'executable';
+    const opt = coff + 20, magic = r.u16(opt);
+    if (magic !== 0x10b && magic !== 0x20b) throw new Error('unknown optional header ' + hex(magic));
+    const wide = magic === 0x20b; out.bits = wide ? 64 : 32;
+    const entry = r.u32(opt + 16), base = wide ? Number(r.u64(opt + 24)) : r.u32(opt + 28);
+    const hdrs = r.u32(opt + 60), sub = r.u16(opt + 68);
+    out.imageBase = hex(base); out.entry = entry ? hex(base + entry) : null;
+    if (sub === 2) out.notes.push('GUI program (windowed)'); if (sub === 3) out.notes.push('console program');
+    const nd = Math.min(r.u32(wide ? opt + 108 : opt + 92), 16), dirs = [];
+    for (let i = 0; i < nd; i++) { const o = (wide ? opt + 112 : opt + 96) + i * 8; dirs.push([r.u32(o), r.u32(o + 4)]); }
+    const st = opt + optsz, raw = [];
+    for (let i = 0; i < nsec; i++) {
+      const o = st + i * 40; if (!r.ok(o, 40)) { out.warnings.push('section table truncated'); break; }
+      let name = ''; for (let k = 0; k < 8; k++) { const c = r.b[o + k]; if (!c) break; name += String.fromCharCode(c); }
+      const vs = r.u32(o + 8), va = r.u32(o + 12), rs = r.u32(o + 16), rp = r.u32(o + 20), c = r.u32(o + 36);
+      raw.push({ va, vs, rp, rs });
+      out.sections.push({ name, addr: hex(base + va), size: rs, perms: (c & 0x40000000 ? 'r' : '-') + (c & 0x80000000 ? 'w' : '-') + (c & 0x20000000 ? 'x' : '-') });
+    }
+    const off = rva => { if (rva < hdrs) return rva; for (const s of raw) { if (rva >= s.va && rva < s.va + Math.max(s.vs, s.rs) && rva - s.va < s.rs) return s.rp + (rva - s.va); } return null; };
+    const str = rva => { const o = off(rva); return o == null ? '?' : r.cstr(o); };
+    if (dirs[1] && dirs[1][0]) {
+      try {
+        let d = off(dirs[1][0]);
+        for (let n = 0; d != null && n < 4096; n++, d += 20) {
+          const oft = r.u32(d), nm = r.u32(d + 12), ft = r.u32(d + 16);
+          if (!oft && !nm && !ft) break;
+          const lib = str(nm); let t = off(oft || ft);
+          for (let k = 0; t != null && k < 65536; k++, t += wide ? 8 : 4) {
+            const v = r.word(t, wide); if (!v) break;
+            const ord = wide ? v >= 2 ** 63 : v >= 2 ** 31;
+            out.imports.push({ lib, name: ord ? '#' + (v & 0xffff) : str((v % 2 ** 31) + 2) });
+          }
+        }
+      } catch (e) { out.warnings.push('import table: ' + e.message); }
+    }
+    if (dirs[14] && dirs[14][0]) { out.dotnet = true; out.notes.push('.NET assembly: decompiles to near-original C# with ILSpy'); }
+    const has = n => out.sections.some(s => s.name.toUpperCase() === n);
+    const lib = n => out.imports.some(i => i.lib.toLowerCase() === n);
+    if (has('UPX0') || has('UPX1')) out.notes.push('packed with UPX: unpack with upx -d first');
+    if (lib('unityplayer.dll')) out.notes.push('Unity game: the code is in <Game>_Data/Managed/Assembly-CSharp.dll');
+    if (out.imports.some(i => i.lib.toLowerCase().startsWith('python'))) out.notes.push('bundles Python: the .pyc files can be extracted');
+    if (lib('msvbvm60.dll')) out.notes.push('Visual Basic 6 program');
+    if (lib('d3d9.dll') || lib('d3dx9_43.dll')) out.notes.push('uses Direct3D 9');
+    if (lib('sdl2.dll') || lib('sdl.dll')) out.notes.push('uses SDL');
+    if (lib('opengl32.dll')) out.notes.push('uses OpenGL');
+    return out;
+  }
+
+  function elf(buf) {
+    const b = new Uint8Array(buf), wide = b[4] === 2, le = b[5] !== 2, r = new R(buf, le);
+    if (b[4] !== 1 && b[4] !== 2) throw new Error('bad ELF class');
+    const out = { format: 'ELF', bits: wide ? 64 : 32, notes: [], warnings: [], sections: [], imports: [] };
+    const type = r.u16(16), mach = r.u16(18);
+    out.kind = { 1: 'object file', 2: 'executable', 3: 'shared object / PIE executable', 4: 'core dump' }[type] || 'type ' + type;
+    out.arch = { 3: 'x86', 62: 'x86-64', 40: 'ARM', 183: 'ARM64' }[mach] || 'machine ' + mach;
+    const e = wide ? Number(r.u64(24)) : r.u32(24); out.entry = e ? hex(e) : null; out.imageBase = '0x0';
+    const shoff = wide ? Number(r.u64(40)) : r.u32(32), shes = r.u16(wide ? 58 : 46), shn = Math.min(r.u16(wide ? 60 : 48), 4096), shx = r.u16(wide ? 62 : 50);
+    const sh = [];
+    if (shoff && shes >= (wide ? 64 : 40)) {
+      for (let i = 0; i < shn; i++) {
+        const o = shoff + i * shes; if (!r.ok(o, shes)) { out.warnings.push('section headers truncated'); break; }
+        sh.push(wide ? { name: r.u32(o), type: r.u32(o + 4), flags: Number(r.u64(o + 8)), addr: Number(r.u64(o + 16)), off: Number(r.u64(o + 24)), size: Number(r.u64(o + 32)), link: r.u32(o + 40), ent: Number(r.u64(o + 56)) }
+                     : { name: r.u32(o), type: r.u32(o + 4), flags: r.u32(o + 8), addr: r.u32(o + 12), off: r.u32(o + 16), size: r.u32(o + 20), link: r.u32(o + 24), ent: r.u32(o + 36) });
+      }
+    } else out.warnings.push('no section headers');
+    const strbase = sh[shx] ? sh[shx].off : null;
+    let symtab = false;
+    for (const s of sh) {
+      const name = strbase != null ? r.cstr(strbase + s.name, 64) : '';
+      if (!s.type && !name) continue;
+      if (s.type === 2) symtab = true;
+      out.sections.push({ name, addr: hex(s.addr), size: s.type === 8 ? 0 : s.size, perms: (s.flags & 2 ? 'r' : '-') + (s.flags & 1 ? 'w' : '-') + (s.flags & 4 ? 'x' : '-') });
+    }
+    const dyn = sh.find(s => s.type === 11);
+    if (dyn && sh[dyn.link]) {
+      const ent = dyn.ent || (wide ? 24 : 16), strs = sh[dyn.link].off;
+      for (let i = 1; i < Math.min(dyn.size / ent, 200000); i++) {
+        const o = dyn.off + i * ent; if (!r.ok(o, ent)) break;
+        const nm = r.u32(o), shndx = r.u16(wide ? o + 6 : o + 14);
+        if (shndx === 0) { const n = r.cstr(strs + nm); if (n) out.imports.push({ lib: '', name: n.split('@')[0] }); }
+      }
+    }
+    if (!symtab && sh.length) out.notes.push('stripped: internal functions have no names');
+    if (out.sections.some(s => s.name.startsWith('.debug_'))) out.notes.push('has debug info: source file names and line numbers');
+    if (out.sections.some(s => s.name === '.gopclntab')) out.notes.push('Go program: function names are recoverable');
+    return out;
+  }
+
+  function info(buf) {
+    const b = new Uint8Array(buf);
+    if (b.length < 4) throw new Error('too small to be a program');
+    const f = detect(b);
+    if (f === 'PE') return pe(buf);
+    if (f === 'ELF') return elf(buf);
+    if (f === 'Mach-O') return { format: 'Mach-O', notes: ['Mac program: detailed reading comes in a later rekit'], warnings: [], sections: [], imports: [] };
+    throw new Error('not a program rekit recognizes (PE, ELF or Mach-O)');
+  }
+
+  function strings(buf, min = 6, cap = 5000) {
+    const b = new Uint8Array(buf), out = []; let total = 0, s = -1;
+    const pr = c => (c >= 0x20 && c <= 0x7e) || c === 9;
+    for (let i = 0; i <= b.length; i++) {
+      if (i < b.length && pr(b[i])) { if (s < 0) s = i; }
+      else if (s >= 0) { if (i - s >= min) { total++; if (out.length < cap) out.push({ off: s, enc: 'ascii', text: String.fromCharCode(...b.subarray(s, Math.min(i, s + 300))) }); } s = -1; }
+    }
+    for (let a = 0; a < 2; a++) {
+      let st = -1, t = '';
+      for (let i = a; i + 1 <= b.length; i += 2) {
+        const ok = i + 1 < b.length && b[i + 1] === 0 && pr(b[i]);
+        if (ok) { if (st < 0) { st = i; t = ''; } if (t.length < 300) t += String.fromCharCode(b[i]); }
+        else if (st >= 0) { if (t.length >= min) { total++; if (out.length < cap) out.push({ off: st, enc: 'utf16', text: t }); } st = -1; }
+      }
+    }
+    out.sort((x, y) => x.off - y.off);
+    return { total, items: out };
+  }
+
+  return { info, strings, detect };
+})();
+if (typeof module !== 'undefined') module.exports = Rk;
+</script>
+
+<script>
+{
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const size = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : n >= 1024 ? Math.round(n / 1024) + ' KB' : n + ' B';
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const store = { get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} } };
+
+let queue = [];       // {id, file, name, bytes, chips:[], status, cls, result}
+let phase = 'idle';   // idle | running | done
+let results = [];
+let current = 0, tab = 'overview';
+
+const menu = $('#menu'), menuBtn = $('#menuBtn');
+function setMenu(open) { menu.hidden = !open; menuBtn.setAttribute('aria-expanded', String(open)); if (open) menu.querySelector('.mi').focus(); }
+menuBtn.addEventListener('click', e => { e.stopPropagation(); setMenu(menu.hidden); });
+document.addEventListener('click', e => { if (!menu.hidden && !menu.contains(e.target)) setMenu(false); });
+menu.addEventListener('click', e => {
+  const b = e.target.closest('.mi'); if (!b) return;
+  setMenu(false);
+  if (b.dataset.act === 'auto') openDialog();
+  else if (b.dataset.act === 'runs') { if (results.length) $('#results').scrollIntoView({ behavior: 'smooth' }); else openDialog(); }
+  else openDialog();
+});
+
+const overlay = $('#overlay');
+function openDialog() { if (phase === 'done') resetQueue(); overlay.hidden = false; render(); $('#closeBtn').focus(); }
+function closeDialog() { overlay.hidden = true; menuBtn.focus(); }
+$('#closeBtn').addEventListener('click', closeDialog);
+$('#cancelBtn').addEventListener('click', () => { if (phase === 'done') { resetQueue(); render(); } else closeDialog(); });
+overlay.addEventListener('click', e => { if (e.target === overlay && phase !== 'running') closeDialog(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') { if (!menu.hidden) setMenu(false); else if (!overlay.hidden && phase !== 'running') closeDialog(); } });
+$('#heroDrop').addEventListener('click', openDialog);
+
+function addFiles(list) {
+  if (phase !== 'idle') return;
+  for (const f of list) {
+    if (queue.some(q => q.name === f.name && q.bytes === f.size)) continue;
+    queue.push({ id: Math.random().toString(36).slice(2), file: f, name: f.name, bytes: f.size, chips: [], status: 'Ready', cls: '' });
+  }
+  queue = queue.slice(0, 50);
+  render();
+}
+const zone = $('#zone');
+zone.addEventListener('dragover', e => { e.preventDefault(); zone.classList.add('over'); });
+zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+zone.addEventListener('drop', e => { e.preventDefault(); zone.classList.remove('over'); addFiles(e.dataTransfer.files); });
+const hero = $('#heroDrop');
+hero.addEventListener('dragover', e => { e.preventDefault(); hero.style.borderColor = 'var(--acc)'; });
+hero.addEventListener('dragleave', () => { hero.style.borderColor = ''; });
+hero.addEventListener('drop', e => { e.preventDefault(); hero.style.borderColor = ''; openDialog(); addFiles(e.dataTransfer.files); });
+$('#pick').addEventListener('change', e => { addFiles(e.target.files); e.target.value = ''; });
+$('#queue').addEventListener('click', e => { const b = e.target.closest('.rm'); if (b) { queue = queue.filter(q => q.id !== b.dataset.id); render(); } });
+
+// A small sample program: this page builds a minimal 64-bit Windows .exe in memory.
+$('#sampleBtn').addEventListener('click', () => {
+  const f = new Uint8Array(0x1000), dv = new DataView(f.buffer);
+  const p16 = (o, v) => dv.setUint16(o, v, true), p32 = (o, v) => dv.setUint32(o, v, true), p64 = (o, v) => dv.setBigUint64(o, BigInt(v), true), put = (o, s) => [...s].forEach((c, i) => f[o + i] = c.charCodeAt(0));
+  f[0] = 0x4d; f[1] = 0x5a; p32(0x3c, 0x80); put(0x80, 'PE\0\0');
+  const coff = 0x84, opt = coff + 20, dirs = opt + 112, st = opt + 240;
+  p16(coff, 0x8664); p16(coff + 2, 3); p16(coff + 16, 240); p16(coff + 18, 0x22);
+  p16(opt, 0x20b); p32(opt + 16, 0x1000); p64(opt + 24, 0x140000000); p32(opt + 60, 0x400); p16(opt + 68, 2); p32(opt + 108, 16);
+  p32(dirs + 8, 0x2000); p32(dirs + 12, 0x100);
+  [['.text', 0x1000, 0x400, 0x60000020], ['.rdata', 0x2000, 0x600, 0x40000040], ['.data', 0x3000, 0x800, 0xc0000040]].forEach(([n, va, raw, c], i) => { const o = st + i * 40; put(o, n); p32(o + 8, 0x200); p32(o + 12, va); p32(o + 16, 0x200); p32(o + 20, raw); p32(o + 36, c); });
+  const rva = x => x - 0x600 + 0x2000;
+  p32(0x600, rva(0x680)); p32(0x60c, rva(0x6c0)); p32(0x610, rva(0x6a0)); p64(0x680, rva(0x6e0)); p64(0x688, rva(0x700)); put(0x6c0, 'KERNEL32.dll'); put(0x6e2, 'ExitProcess'); put(0x702, 'GetTickCount');
+  p32(0x614, rva(0x720)); p32(0x620, rva(0x760)); p32(0x624, rva(0x740)); p64(0x720, rva(0x780)); put(0x760, 'd3d9.dll'); put(0x782, 'Direct3DCreate9');
+  put(0x800, 'HIGH SCORE: %d\0Press Start\0GAME OVER\0level1.dat\0');
+  addFiles([new File([f], 'SampleGame.exe')]);
+});
+
+const STEPS = { standard: ['info', 'sections', 'imports', 'strings'], quick: ['info', 'strings'] };
+const DEEP = ['functions', 'decompile'];
+function stepList() { return STEPS[$('#preset').value].concat($('#deep').checked ? DEEP : []); }
+
+async function sha256(buf) {
+  try { const h = await crypto.subtle.digest('SHA-256', buf); return [...new Uint8Array(h)].map(x => x.toString(16).padStart(2, '0')).join(''); }
+  catch { return null; }
+}
+
+$('#startBtn').addEventListener('click', async () => {
+  if (!queue.length || phase !== 'idle') return;
+  phase = 'running'; results = [];
+  const steps = stepList();
+  for (const q of queue) q.chips = steps.map(s => ({ s, cls: '' }));
+  render();
+  for (const q of queue) {
+    q.status = 'Reading'; q.cls = 'run'; render();
+    const buf = await q.file.arrayBuffer();
+    const sha = await sha256(buf);
+    const res = { name: q.name, bytes: q.bytes, sha256: sha, steps: {} };
+    const seen = sha && store.get('rekit:done:' + sha);
+    let failed = false;
+    for (const c of q.chips) {
+      c.cls = 'run'; q.status = 'Running · ' + c.s; render();
+      await sleep(220);
+      try {
+        if (c.s === 'info') { res.info = Rk.info(buf); c.cls = 'ok'; }
+        else if (c.s === 'sections') { if (!res.info) throw new Error('needs info'); c.cls = 'ok'; }
+        else if (c.s === 'imports') { if (!res.info) throw new Error('needs info'); c.cls = 'ok'; }
+        else if (c.s === 'strings') { res.strings = Rk.strings(buf); c.cls = 'ok'; }
+        else { c.cls = 'off'; c.label = c.s + ' · desktop'; }
+      } catch (e) { c.cls = 'fail'; res.steps[c.s] = e.message; if (c.s === 'info') { failed = true; } }
+      render();
+      if (failed) { for (const d of q.chips) if (!d.cls) { d.cls = 'off'; d.label = d.s + ' · skipped'; } break; }
+    }
+    q.result = res;
+    if (failed) { q.status = 'Not a program'; q.cls = 'fail'; }
+    else { q.status = seen ? 'Done · seen before' : 'Done'; q.cls = 'ok'; if (sha) store.set('rekit:done:' + sha, Date.now()); }
+    results.push(res);
+    render();
+  }
+  phase = 'done'; current = 0; tab = 'overview';
+  render(); renderResults();
+});
+
+function resetQueue() { queue = []; phase = 'idle'; }
+
+function render() {
+  const n = queue.length, done = queue.filter(q => q.cls === 'ok' || q.cls === 'fail').length;
+  $('#phase').textContent = phase === 'idle' ? (n ? `${n} file${n > 1 ? 's' : ''} ready` : 'Add files to begin') : phase === 'running' ? `Analyzing: ${done} of ${n} done` : 'Finished';
+  zone.hidden = phase !== 'idle';
+  $('#opts').hidden = phase !== 'idle';
+  $('#opts').style.display = phase !== 'idle' ? 'none' : '';
+  $('#startBtn').hidden = phase !== 'idle';
+  $('#startBtn').disabled = !n;
+  $('#cancelBtn').textContent = phase === 'done' ? 'Analyze more' : 'Cancel';
+  $('#cancelBtn').hidden = phase === 'running';
+  $('#foot').textContent = phase === 'running' ? 'Each step runs on its own. Keep this window open.' : phase === 'done' ? '' : 'Files are read on this device only. Files analyzed before are marked.';
+  const box = $('#doneBox');
+  box.hidden = phase !== 'done';
+  if (phase === 'done') {
+    const progs = results.filter(r => r.info).length;
+    box.innerHTML = `${progs} of ${results.length} file${results.length > 1 ? 's' : ''} analyzed. <button class="btn primary" id="seeBtn" style="margin-left:8px">See results</button>`;
+    $('#seeBtn').addEventListener('click', () => { closeDialog(); $('#results').scrollIntoView({ behavior: 'smooth' }); });
+  }
+  $('#queue').innerHTML = queue.map(q => `
+    <li class="f">
+      <div class="fh">
+        <span class="dot" style="background:${q.cls === 'ok' ? 'var(--acc)' : q.cls === 'run' ? 'var(--warn-line)' : q.cls === 'fail' ? 'var(--bad)' : 'var(--faint)'}"></span>
+        <span class="fn mono">${esc(q.name)}</span>
+        <span class="fs">${size(q.bytes)}</span>
+        <span class="st" style="color:${q.cls === 'ok' ? 'var(--acc)' : q.cls === 'run' ? 'var(--warn)' : q.cls === 'fail' ? 'var(--bad)' : 'var(--soft)'}">${esc(q.status)}</span>
+        ${phase === 'idle' ? `<button class="rm" data-id="${q.id}" aria-label="Remove ${esc(q.name)}">✕</button>` : ''}
+      </div>
+      ${q.chips.length ? `<div class="chips">${q.chips.map(c => `<span class="chip ${c.cls}">${esc(c.label || c.s)}</span>`).join('')}</div>` : ''}
+    </li>`).join('');
+}
+
+function renderResults() {
+  const el = $('#results');
+  if (!results.length) { el.hidden = true; return; }
+  el.hidden = false;
+  const progs = results.filter(r => r.info);
+  const imports = progs.reduce((a, r) => a + r.info.imports.length, 0);
+  const strs = progs.reduce((a, r) => a + (r.strings ? r.strings.total : 0), 0);
+  const r = results[current];
+  const files = results.map((x, i) => `<button class="fbtn" data-i="${i}" aria-current="${i === current}"><span class="mono">${esc(x.name)}</span><small>${x.info ? esc(`${x.info.format} ${x.info.bits ? x.info.bits + '-bit ' : ''}${x.info.arch || ''}`) : 'not a program'}</small></button>`).join('');
+  let body = '';
+  if (!r.info) body = `<p class="err">${esc(r.steps.info || 'Could not read this file')}</p>`;
+  else if (tab === 'overview') {
+    const i = r.info;
+    body = `<dl class="kv">
+      <dt>Format</dt><dd>${esc(i.format)} ${i.bits ? esc(i.bits + '-bit') : ''} ${esc(i.arch || '')}</dd>
+      <dt>Kind</dt><dd>${esc(i.kind || '?')}</dd>
+      <dt>Entry point</dt><dd class="mono">${esc(i.entry || 'none')}</dd>
+      <dt>Size</dt><dd>${size(r.bytes)}</dd>
+      <dt>SHA-256</dt><dd class="mono" style="font-size:13px">${esc(r.sha256 || 'not available here')}</dd>
+      <dt>Sections</dt><dd>${i.sections.length}</dd>
+      <dt>Imports</dt><dd>${i.imports.length} functions</dd>
+      <dt>Strings</dt><dd>${r.strings ? r.strings.total.toLocaleString() : 'not run'}</dd>
+    </dl>
+    <div class="pills">${i.notes.map(n => `<span class="pill">${esc(n)}</span>`).join('')}${i.warnings.map(n => `<span class="pill w">${esc(n)}</span>`).join('')}</div>
+    <p class="note" style="margin:0">Next, in the rekit program: <span class="mono">rekit ${i.dotnet ? 'decompile ' + esc(r.name) + ' --out src/' : 'functions ' + esc(r.name) + ' --sort size'}</span></p>`;
+  } else if (tab === 'sections') {
+    body = r.info.sections.length ? `<div class="scroll"><table><thead><tr><th>Name</th><th>Address</th><th>Size</th><th>Perms</th></tr></thead><tbody>${r.info.sections.map(s => `<tr><td class="mono">${esc(s.name)}</td><td class="mono">${esc(s.addr)}</td><td>${size(s.size)}</td><td class="mono">${esc(s.perms)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="note">No sections.</p>';
+  } else if (tab === 'imports') {
+    const by = {}; for (const x of r.info.imports) (by[x.lib || 'shared libraries'] ||= []).push(x.name);
+    body = Object.keys(by).length ? `<ul class="lst mono">${Object.entries(by).map(([l, ns]) => `<li><b>${esc(l)}</b> <span style="color:var(--soft)">(${ns.length})</span><br>${ns.slice(0, 60).map(esc).join(', ')}${ns.length > 60 ? ' …' : ''}</li>`).join('')}</ul>` : '<p class="note">No imports.</p>';
+  } else if (tab === 'strings') {
+    body = r.strings ? `<p class="note" style="margin:0">${r.strings.total.toLocaleString()} strings of 6+ characters${r.strings.total > 400 ? ', first 400 shown' : ''}.</p><ul class="lst mono">${r.strings.items.slice(0, 400).map(s => `<li><span style="color:var(--faint)">${'0x' + s.off.toString(16).padStart(6, '0')}${s.enc === 'utf16' ? ' u16' : ''}</span> ${esc(s.text)}</li>`).join('')}</ul>` : '<p class="note">Strings step was not run.</p>';
+  } else if (tab === 'json') {
+    const lite = { ...r, strings: r.strings ? { total: r.strings.total, first: r.strings.items.slice(0, 50) } : null };
+    body = `<button class="btn" id="copyBtn">Copy report JSON</button><pre class="mono" style="font-size:12.5px;max-height:380px;overflow:auto;margin:0;background:var(--well);padding:12px;border-radius:8px;border:1px solid var(--line)">${esc(JSON.stringify(lite, null, 2))}</pre>`;
+  }
+  el.innerHTML = `
+    <h2>Results</h2>
+    <div class="sum">
+      <div class="k"><b>${results.length}</b><span>files</span></div>
+      <div class="k"><b>${progs.length}</b><span>programs read</span></div>
+      <div class="k"><b>${imports.toLocaleString()}</b><span>imported functions</span></div>
+      <div class="k"><b>${strs.toLocaleString()}</b><span>strings found</span></div>
+    </div>
+    <div class="files">
+      <div class="flist">${files}</div>
+      <div class="detail">
+        <h3 class="mono">${esc(r.name)}</h3>
+        <div class="tabs" role="tablist">${['overview', 'sections', 'imports', 'strings', 'json'].map(t => `<button class="tab" role="tab" data-t="${t}" aria-selected="${t === tab}">${t === 'json' ? 'Report' : t[0].toUpperCase() + t.slice(1)}</button>`).join('')}</div>
+        ${body}
+      </div>
+    </div>`;
+  el.querySelectorAll('.fbtn').forEach(b => b.addEventListener('click', () => { current = +b.dataset.i; renderResults(); }));
+  el.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => { tab = b.dataset.t; renderResults(); }));
+  const cp = $('#copyBtn');
+  if (cp) cp.addEventListener('click', async () => {
+    const lite = { ...r, strings: r.strings ? { total: r.strings.total, first: r.strings.items.slice(0, 50) } : null };
+    try { await navigator.clipboard.writeText(JSON.stringify(lite, null, 2)); cp.textContent = 'Copied'; } catch { cp.textContent = 'Copy not allowed here: select the text below'; }
+  });
+}
+
+render();
+}
+</script>
+</body>
+</html>

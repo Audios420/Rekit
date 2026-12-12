@@ -1,0 +1,6 @@
+/target
+*.rekit.json
+/installer/output/
+/desktop/target
+/desktop/gen
+/engine/target

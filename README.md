@@ -1,1 +1,308 @@
-# Rekit
+# rekit
+
+A small reverse engineering toolkit in Rust. It opens Windows (.exe/.dll) and
+Linux (ELF) executables and tells you what they are and how they were built.
+It lists their sections, imports, symbols and strings, and hexdumps raw bytes.
+It also **finds every function** in x86 code, even in stripped binaries.
+It shows who calls what, and disassembles with real names for calls,
+imports and strings.
+
+The core has **zero dependencies**. Disassembly is an optional feature that
+uses the pure-Rust [`iced-x86`](https://crates.io/crates/iced-x86) decoder.
+
+## Build
+
+```bash
+cargo build --release                    # core only
+cargo build --release --features disasm  # with the x86/x86-64 disassembler
+cargo test
+```
+
+The binary is `target/release/rekit`.
+
+## Install on Windows
+
+Download `rekit-<version>-setup-x64.exe` and run it. It installs for your user
+account without admin rights; "install for all users" is offered too. It
+offers to add rekit to PATH and adds Start menu shortcuts, including a
+**rekit command prompt**. Uninstall from Settings › Apps, which also removes
+the PATH entry.
+
+Getting the installer:
+
+- **GitHub Actions** (no setup): push this repo to GitHub. The
+  `windows-installer` workflow builds and tests rekit on Windows, makes the
+  installer, test-installs and uninstalls it, and uploads it as an artifact.
+  Push a tag such as `v0.5.1` and it is also attached to a GitHub Release.
+- **On your own PC**: install Rust (https://rustup.rs) and Inno Setup 6
+  (`winget install JRSoftware.InnoSetup`), then run
+  `powershell -ExecutionPolicy Bypass -File installer\build.ps1`.
+  Add `-Test` to run the tests first. The installer lands in `installer\output\`.
+
+The build isn't code-signed, so SmartScreen may show "unknown publisher".
+
+## Use
+
+```bash
+rekit info game.exe                  # format, arch, entry, and build hints (.NET, Unity, UPX, Python...)
+rekit sections game.exe
+rekit imports game.exe --grep d3d    # what it calls from other DLLs
+rekit symbols game.exe               # exports / symbol table
+rekit strings game.exe --min 6       # ASCII + UTF-16 text, with the section each was found in
+rekit hexdump game.exe --addr 0x401000 --len 64
+rekit disasm game.exe                # from the entry point, calls/imports/strings named
+rekit disasm game --at main --until-ret
+
+# code analysis (needs --features disasm)
+rekit functions game.exe --sort size # every function: size, callers, how it was found
+rekit xrefs game.exe --to "HIGH SCORE"   # which code uses this string
+rekit xrefs game.exe --to MessageBoxA    # who calls this import (directly or via thunks)
+rekit callgraph game.exe --at main
+rekit callgraph game.exe --dot | dot -Tsvg > calls.svg
+rekit cfg game.exe --at main --dot | dot -Tsvg > main.svg   # blocks with their disassembly
+
+# decompile (needs Ghidra or ilspycmd installed; see below)
+rekit decompile game.exe --at main          # C via Ghidra, with rekit's names
+rekit decompile game.exe --all --out src/   # every function, one .c file each
+rekit decompile Game.dll --out csharp/      # .NET: a C# project via ILSpy
+
+# your notes, saved in game.exe.rekit.json and used by every command
+rekit rename game.exe 0x401230 update_player
+rekit comment game.exe 0x401248 "subtracts a life here"
+rekit notes game.exe
+```
+
+### How functions are found
+
+1. **Seeds the file vouches for:** entry point, symbols, exports, PE x64 `.pdata` and ELF `.eh_frame`. The last two give exact function ranges and survive stripping.
+2. **Recursive descent:** every direct `call` target becomes a function. Every branch is followed. Jumps to another function, or backwards past the start, are tail calls.
+3. **Import awareness:** calls through IAT/GOT slots resolve to `KERNEL32!ExitProcess` or `printf`. Stubs that only `jmp [import]` become `j_Name` (PE) or `name@plt` (ELF). Calls to no-return imports (`exit`, `abort`, `ExitProcess`, ...) end the path, so the data that follows isn't decoded as code.
+4. **No-return inference:** each callee is analyzed before its call site, so calls to internal functions that never return (`fatal_error`, `die`) end the caller's path too.
+5. **Switch statements:** jump tables are recovered from the bounds check plus the table base, in the gcc/clang PIC, MSVC RVA and absolute-pointer layouts.
+6. **Pointers:** `lea reg, [code address]` seeds a function (callbacks, vtables, `main`).
+7. **`main` in stripped Linux binaries:** the function `_start` hands to `__libc_start_main`.
+8. **Prologue scan:** `endbr64` / `push rbp; mov rbp, rsp` after padding finds functions nothing references directly.
+
+Add `--json` to any command for machine-readable output. Errors print
+`{"ok": false, "error": ...}` and exit 1. Usage errors exit 2.
+
+## The rekit window
+
+The installer adds **rekit** to the Start menu: a desktop window over the same engine.
+
+- **Start:** drop a program (or browse); recent files; which decompilers are installed.
+- **Workspace:** Functions / Imports / Strings on the left; Decompile, Disassembly, Graph
+  (basic blocks) and Hex in the middle; an inspector on the right to rename, comment, and
+  jump to callers and callees. Ctrl K goes to an address or name; 1–4 switch views.
+  Every step is logged as the rekit command it ran.
+- **Automatic:** drop many files, tick the steps, and get a report (and source projects)
+  in `Documents\rekit\runs`.
+
+It's a Tauri app in `desktop/` (HTML/CSS/JS in `desktop/ui/`), and it runs the `rekit`
+program next to it with `--json` for everything, so the window and the command line always
+agree. Build: `cd desktop && cargo build --release` (Windows needs WebView2, built into
+Windows 11; Linux needs the webkit2gtk packages Tauri lists).
+
+## Web page on localhost
+
+```bash
+rekit serve            # http://localhost:8080
+rekit serve --port 9000 --open
+```
+
+This serves the Automatic page (`web/index.html`, compiled into the binary):
+the Analyze ▾ › Automatic… menu, a drop zone, step-by-step progress and
+results. It binds to 127.0.0.1 only. Dropped files are read by the browser
+itself (format, sections, imports, strings, SHA-256), and nothing is uploaded.
+Function discovery and decompiling are marked "desktop" and are still run with
+the CLI or `rekit batch`.
+
+## Batch mode
+
+Analyze a whole folder of files unattended, for example overnight from cron.
+This carries over the REA automation kit's design, now running rekit's own
+commands:
+
+```bash
+rekit batch init --dir work        # writes work/rekit-batch.json, work/inbox/, work/runs/
+cp old_builds/*.exe work/inbox/
+rekit batch plan --dir work        # the exact commands each file will get
+rekit batch run  --dir work        # run; finished files are skipped next time (--force redoes them)
+```
+
+`rekit-batch.json` decides what runs:
+
+- **Pipelines per file type.** Classification uses rekit's own parse
+  (`dotnet`, `PE`, `ELF`, `Mach-O`, `any`). Each pipeline is a list of steps
+  (`info`, `strings`, `functions`, ...). Steps can be `optional`, and each can
+  have its own `timeout_seconds`.
+- **Only read-only commands.** `rename`, `comment` and `batch` are refused, as
+  is the `--out` flag. `decompile` starts Ghidra/ILSpy, so it runs only with
+  `"allow_external_tools": true`. Tool paths go in `policy.ghidra` /
+  `policy.ilspy`.
+- **`foreach`** feeds values from one step's JSON into another, e.g.
+  disassemble the 10 biggest functions. Values must match a fixed pattern
+  (`address`, `symbol`, `decimal`) and may not start with `-`, and nothing
+  passes through a shell.
+- **Each step is its own process** with a deadline, so a malformed file can only
+  fail its own step.
+
+Each run writes `runs/<UTC time>/`: `audit.jsonl` (every step's command, exit
+code and time), `summary.md` / `summary.json`, and one folder per file with
+each step's JSON output, marked `untrusted_content`. Files are identified by
+SHA-256, and a lock stops two runs from colliding.
+
+Example cron line (every night at 2:17):
+
+```
+17 2 * * * cd /home/me/work && rekit batch run >> runs/cron.log 2>&1
+```
+
+## Decompiling
+
+**Native x86 and x64 code decompiles out of the box.** rekit ships Ghidra's C++
+decompiler engine as a small helper program (`rekit-decomp`, in `engine/`): no Java and
+no Ghidra install needed.
+
+```
+rekit decompile mygame.exe --at main
+```
+
+It gets rekit's own knowledge of the file (sections, functions and your names, imports,
+globals, strings), so the C uses names and string literals. What full Ghidra adds is its
+whole-program Java analysis (Windows API types, library signatures), so with the
+built-in engine expect a few more `undefined4` / `param_1`. If Ghidra is installed, rekit
+uses it instead; `--with builtin` or `--with ghidra` choose explicitly.
+
+Full Ghidra and ILSpy, when you want them:
+
+- **Native code (C/C++):** [Ghidra](https://github.com/NationalSecurityAgency/ghidra/releases), run headless. Install it (it needs a 64-bit JDK), then pass `--ghidra <install folder>` or set `GHIDRA_INSTALL_DIR`.
+  The first `decompile` of a file imports and analyzes it into a cached Ghidra project (`~/.cache/rekit`), which can take a few minutes for a big game. After that each run reuses the cache read-only and takes seconds. `--fresh` rebuilds it.
+  rekit passes its own function names and your `rename`s to Ghidra, so the C uses them. It also works out the address offset when Ghidra loads the file at a different base (e.g. 0x100000 for Linux PIE).
+- **.NET (C#, VB.NET, Unity's Assembly-CSharp.dll):** ILSpy's command-line tool, `dotnet tool install --global ilspycmd`. rekit picks it automatically for .NET files. You get near-original C#, usually with the original names.
+
+`rekit info` tells you which one your file needs.
+
+## Getting source you can build
+
+```
+rekit export mygame.exe --out mygame-src
+```
+
+- **.NET:** a C# project (`src/*.csproj`). `cd mygame-src/src && dotnet build` compiles it; this is close to your original code.
+- **Native (C/C++):** every function, decompiled by Ghidra and made into a C project:
+
+  ```
+  mygame-src/
+    BUILD_REPORT.md     which functions compile, and the first error for each that doesn't
+    include/ghidra.h    Ghidra's types (undefined4, CONCAT44...) as real C
+    include/globals.h   DAT_/PTR_/s_ data the code refers to (types are guesses)
+    include/types.h     classes and structs it names (fill in the fields)
+    include/functions.h prototypes
+    src/*.c             one file per function; src/globals.c
+    app/main.c          calls original_main, so `make run` runs the program
+    tests/test_main.c   check recovered functions against the original
+    Makefile, CMakeLists.txt
+  ```
+
+  `make run` builds the functions that compile and runs them; `make test` runs your checks; `make` builds everything, so it shows what's left to fix. Fix a function, rename things with `rekit rename`, export again.
+
+  This is a reconstruction, not your original source: comments, names and struct layouts are gone. Compiling shows a function is valid C; testing it against the real game shows it behaves the same.
+
+  Needs Ghidra (as for `decompile`) and gcc or clang for the compile check (Windows: LLVM or MSYS2). `--no-build` skips the check.
+
+## Getting help from an AI (Claude Code and others)
+
+`rekit mcp` makes rekit an [MCP](https://modelcontextprotocol.io) server: an AI assistant can then
+run rekit's commands itself (info, functions, strings, xrefs, disassembly, control-flow graphs,
+decompile, export) while it works through a hard function with you. It can also record what it
+figures out with `rename` and `comment`, so the names show up in your own later commands and exports.
+
+```
+rekit mcp --print-config --root "C:\Games\MyOldGame"
+```
+
+prints the setup line for each tool with your real paths. For Claude Code:
+
+```
+claude mcp add rekit -- rekit mcp --root "C:\Games\MyOldGame"
+```
+
+Then ask, for example: *"Use rekit on MyGame.exe. Find the function that draws the high-score table,
+explain it, and rename what you can."*
+
+Claude Desktop, Cursor, Windsurf, Gemini CLI and Codex use the same command in their MCP settings
+(`--print-config` shows each). Safety: the AI can only reach files inside the `--root` folders
+(default: the folder it was started in, links out of it included); every call is a normal rekit
+command with a time limit, and large outputs are cut so they fit the AI's context. Nothing is
+uploaded by rekit itself; the AI tool sends what it reads to its own service, as with any file
+you show it. Pass `--ghidra DIR` / `--ilspy PATH` so the AI can decompile.
+
+## How it's built
+
+```
+src/
+  reader.rs        bounds-checked reads; parsing never indexes raw slices
+  binary/mod.rs    format-neutral model: Binary, Section, Import, Symbol
+  binary/pe.rs     PE/PE32+: headers, sections, imports, exports, .NET detection, hints
+  binary/elf.rs    ELF32/64, both endians: sections, symbols, versioned imports
+  strings.rs       ASCII and UTF-16LE string scanner
+  decode.rs        decoder interface (length, flow, targets) + iced-x86 backend
+  analysis.rs      function discovery, no-return inference, jump tables, basic blocks, xrefs
+  binary/eh_frame.rs  ELF unwind info (CIE/FDE) -> exact function ranges
+  project.rs       FILE.rekit.json: names and comments
+  serve.rs         `rekit serve`: tiny std-only HTTP server for the web page (localhost only)
+  batch.rs         batch mode: rules, pipelines, foreach checks, runner, audit, summaries
+  hash.rs          SHA-256 (dependency-free)
+  decompile/builtin.rs  the built-in decompiler backend: request file in, C out
+  mcp.rs           `rekit mcp`: MCP server (JSON-RPC over stdio) exposing rekit's commands as AI tools
+  export.rs        `rekit export`: compilable C projects from Ghidra output, compile check, report
+  decompile/       Ghidra headless + ILSpy runners, tool discovery, cache, timeouts
+    RekitDecompile.java  the Ghidra script rekit drives
+  disasm.rs        listing with names and string comments
+  json.rs          tiny JSON writer and parser
+  main.rs          CLI
+tests/parse.rs     a hand-built PE, the test binary's own ELF, and a
+                   truncation/bit-flip test that every malformed input must survive
+tests/analysis.rs  hand-assembled programs run through a mini decoder: every
+                   discovery route, tail calls, thunks, no-return imports, xrefs
+tests/decompile.rs the real rekit binary against fake analyzeHeadless/ilspycmd
+                   scripts that follow the tools' command-line contracts
+tests/export.rs    export end to end: realistic Ghidra C, then make run / make test
+                   / CMake with the real gcc and clang
+tests/builtin.rs   real x86-64 code decompiled by the built-in engine (when built)
+tests/mcp.rs       the MCP server spoken to like an AI client: handshake, tools,
+                   folder limits (../, absolute paths, links), bad requests
+tests/batch.rs     batch runs end to end: plan, skip-finished, --force, foreach
+                   injection rejection, refused rules, lock, timeouts
+engine/             rekit-decomp: Ghidra's C++ decompiler (vendored, Apache 2.0) + rekit_decomp.cc driver
+desktop/            the rekit window (Tauri): src/main.rs runs rekit, ui/ draws it
+web/index.html      the Automatic web page served by `rekit serve`
+installer/          Windows installer: rekit.iss (Inno Setup), build.ps1, GETTING-STARTED.txt
+.github/workflows/  windows-installer.yml: build, test, package, test-install on Windows
+tests/ghidra-script/check.sh  compiles and runs the Ghidra script against
+                   stand-in Ghidra classes (needs a JDK)
+```
+
+Every file you open is treated as hostile input. Each read is checked,
+loops have hard caps, and malformed tables produce warnings instead of
+crashes.
+
+## Status
+
+v0.9. See [ROADMAP.md](ROADMAP.md).
+
+The analysis engine is written against a small `InsnDecoder` trait, so it is
+tested without iced-x86. It is also checked against objdump's decoding of real
+binaries, using their symbol tables and unwind info as the answer key:
+
+| binary (stripped decoding) | true functions | found | exact size | overruns | code reached |
+|---|---|---|---|---|---|
+| ls     |   188 | 100% | 97% | 0 | 92% |
+| tar    |   609 | 100% | 99% | 0 | 94% |
+| bash   | 2,345 | 100% | 80% | 0 | 94% |
+| python3 | 11,510 | 100% | 73% | 0 | 88% |
+
+Size misses come out short (an unrecovered path), never too long.
+
+Only analyze software you wrote, own, or are authorized to examine.

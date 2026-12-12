@@ -1,0 +1,1016 @@
+//! Function discovery and cross-references by recursive descent.
+//!
+//! Starting from places we know code begins (entry point, symbols, exports,
+//! PE .pdata), we follow every branch and call. Each call target becomes a new
+//! function. Along the way we record who calls what and which data each
+//! instruction touches. Afterwards a prologue scan picks up functions nothing
+//! reaches directly (e.g. only called through function-pointer tables).
+
+use crate::binary::Binary;
+use crate::decode::{Flow, Insn, InsnDecoder};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+/// Why we believe a function starts here. Ordered from most to least certain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Source {
+    Symbol,
+    Entry,
+    /// PE .pdata or ELF .eh_frame.
+    Unwind,
+    Call,
+    Pointer,
+    Prologue,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Source::Symbol => "symbol",
+            Source::Entry => "entry",
+            Source::Unwind => "unwind",
+            Source::Call => "call",
+            Source::Pointer => "pointer",
+            Source::Prologue => "prologue",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Function {
+    pub addr: u64,
+    pub name: String,
+    pub source: Source,
+    /// One past the highest instruction byte reached.
+    pub end: u64,
+    pub insn_count: usize,
+    /// Direct call (and tail-call) targets, in order of first appearance.
+    pub calls: Vec<u64>,
+    /// Imports called, as display names.
+    pub import_calls: Vec<String>,
+    /// Set if this function is just `jmp [import]` (a PLT stub / import thunk).
+    pub thunk_of: Option<usize>,
+    /// Basic blocks in address order: the function's control-flow graph.
+    pub blocks: Vec<Block>,
+    /// False if every path ends in a no-return call, int3/ud2, or a tail call
+    /// to a no-return function. Calls to it then end the caller's path.
+    pub may_return: bool,
+}
+
+/// A straight run of instructions with one way in and one way out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub start: u64,
+    /// One past the last instruction byte.
+    pub end: u64,
+    pub insn_count: usize,
+    /// Successor blocks inside this function. Empty for returns, tail calls,
+    /// no-return calls, and unresolved indirect jumps.
+    pub succs: Vec<u64>,
+    pub exit: BlockExit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockExit {
+    /// Falls into the next block.
+    FallThrough,
+    Jump,
+    CondJump,
+    Switch,
+    Return,
+    /// Tail call, unresolved indirect jump, no-return call, or int3/hlt/ud2.
+    Leave,
+}
+
+impl BlockExit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BlockExit::FallThrough => "fallthrough",
+            BlockExit::Jump => "jump",
+            BlockExit::CondJump => "branch",
+            BlockExit::Switch => "switch",
+            BlockExit::Return => "return",
+            BlockExit::Leave => "leave",
+        }
+    }
+}
+
+/// A recovered switch-statement jump table.
+#[derive(Debug, Clone)]
+pub struct JumpTable {
+    /// The indirect jump that uses it.
+    pub jump: u64,
+    pub table: u64,
+    /// Case targets in table order (may repeat).
+    pub targets: Vec<u64>,
+}
+
+impl Function {
+    pub fn size(&self) -> u64 {
+        self.end.saturating_sub(self.addr)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefKind {
+    Call,
+    TailCall,
+    ImportCall,
+    ImportJump,
+    /// Reads/writes memory at the address.
+    Data,
+    /// Takes the address (lea / immediate): strings, function pointers.
+    Address,
+}
+
+impl RefKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RefKind::Call => "call",
+            RefKind::TailCall => "tail-call",
+            RefKind::ImportCall => "import-call",
+            RefKind::ImportJump => "import-jump",
+            RefKind::Data => "data",
+            RefKind::Address => "address",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct XRef {
+    /// Address of the referencing instruction.
+    pub from: u64,
+    /// Function containing it.
+    pub func: u64,
+    pub to: u64,
+    pub kind: RefKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_functions: usize,
+    pub max_insns_per_function: usize,
+    pub max_total_insns: usize,
+    /// Scan executable sections for function prologues nothing calls.
+    pub prologue_scan: bool,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_functions: 200_000,
+            max_insns_per_function: 250_000,
+            max_total_insns: 30_000_000,
+            prologue_scan: true,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Analysis {
+    pub functions: BTreeMap<u64, Function>,
+    pub xrefs: Vec<XRef>,
+    /// Import slot address -> index into `Binary::imports`.
+    pub import_slots: HashMap<u64, usize>,
+    pub jump_tables: Vec<JumpTable>,
+    /// User names for addresses that aren't function starts (globals, labels).
+    pub labels: HashMap<u64, String>,
+    pub total_insns: usize,
+    pub warnings: Vec<String>,
+    owner: HashMap<u64, u64>,
+}
+
+/// Imports that never return, so code after a call to them is not followed.
+const NO_RETURN: &[&str] = &[
+    "__libc_start_main",
+    "exit",
+    "_exit",
+    "_Exit",
+    "abort",
+    "quick_exit",
+    "__stack_chk_fail",
+    "__assert_fail",
+    "__cxa_throw",
+    "__cxa_rethrow",
+    "longjmp",
+    "_longjmp",
+    "siglongjmp",
+    "err",
+    "errx",
+    "verr",
+    "verrx",
+    "__fortify_fail",
+    "ExitProcess",
+    "ExitThread",
+    "FatalExit",
+    "FatalAppExitA",
+    "FatalAppExitW",
+    "_CxxThrowException",
+    "RtlExitUserProcess",
+    "_invalid_parameter_noinfo_noreturn",
+    "__std_terminate",
+    "terminate",
+];
+
+impl Analysis {
+    /// Best name for an address: function, import slot, or symbol.
+    pub fn name_of(&self, bin: &Binary, addr: u64) -> Option<String> {
+        if let Some(f) = self.functions.get(&addr) {
+            return Some(f.name.clone());
+        }
+        if let Some(l) = self.labels.get(&addr) {
+            return Some(l.clone());
+        }
+        if let Some(&i) = self.import_slots.get(&addr) {
+            return Some(bin.imports[i].display_name());
+        }
+        bin.symbols
+            .iter()
+            .find(|s| s.addr == addr)
+            .map(|s| s.name.clone())
+    }
+
+    pub fn function_named(&self, name: &str) -> Option<&Function> {
+        self.functions.values().find(|f| f.name == name)
+    }
+
+    /// The function an instruction address belongs to.
+    pub fn function_containing(&self, addr: u64) -> Option<&Function> {
+        if let Some(f) = self.owner.get(&addr).and_then(|a| self.functions.get(a)) {
+            return Some(f);
+        }
+        self.functions
+            .range(..=addr)
+            .next_back()
+            .map(|(_, f)| f)
+            .filter(|f| addr < f.end)
+    }
+
+    /// Distinct instructions reached (functions can share code).
+    pub fn covered_insns(&self) -> usize {
+        self.owner.len()
+    }
+
+    pub fn xrefs_to(&self, start: u64, end: u64) -> Vec<XRef> {
+        self.xrefs
+            .iter()
+            .copied()
+            .filter(|x| x.to >= start && x.to < end)
+            .collect()
+    }
+}
+
+pub fn analyze(
+    bin: &Binary,
+    data: &[u8],
+    dec: &dyn InsnDecoder,
+    limits: Limits,
+) -> Result<Analysis, String> {
+    let bitness = bin.arch.x86_bitness().ok_or_else(|| {
+        format!(
+            "code analysis supports x86 and x86-64 only (this file is {})",
+            bin.arch
+        )
+    })?;
+    let mut e = Engine {
+        bin,
+        data,
+        dec,
+        bitness,
+        limits,
+        a: Analysis::default(),
+        known: HashSet::new(),
+        queue: VecDeque::new(),
+        main_candidate: None,
+        decode_failures: 0,
+        sources: HashMap::new(),
+        hint_end: bin
+            .func_hints
+            .iter()
+            .filter_map(|h| h.end.map(|e| (h.addr, e)))
+            .collect(),
+        in_progress: HashSet::new(),
+        depth: 0,
+    };
+    for (i, imp) in bin.imports.iter().enumerate() {
+        if let Some(s) = imp.slot {
+            e.a.import_slots.insert(s, i);
+        }
+    }
+
+    // Seeds the file itself vouches for.
+    for s in bin
+        .symbols
+        .iter()
+        .filter(|s| s.is_function && bin.is_code(s.addr))
+    {
+        e.seed(s.addr, Source::Symbol);
+    }
+    if let Some(entry) = bin.entry.filter(|&a| bin.is_code(a)) {
+        e.seed(entry, Source::Entry);
+    }
+    for h in bin.func_hints.iter().filter(|h| bin.is_code(h.addr)) {
+        e.seed(h.addr, Source::Unwind);
+    }
+    e.drain();
+
+    if limits.prologue_scan {
+        // Repeat: functions found by prologue can call further unseen functions.
+        loop {
+            let found = e.prologue_candidates();
+            if found.is_empty() {
+                break;
+            }
+            for a in found {
+                e.seed(a, Source::Prologue);
+            }
+            e.drain();
+        }
+    }
+    e.finish_names();
+    if e.decode_failures > 0 {
+        e.a.warnings.push(format!(
+            "{} instructions could not be decoded (data in code, or obfuscation)",
+            e.decode_failures
+        ));
+    }
+    Ok(e.a)
+}
+
+struct Engine<'a> {
+    bin: &'a Binary,
+    data: &'a [u8],
+    dec: &'a dyn InsnDecoder,
+    bitness: u32,
+    limits: Limits,
+    a: Analysis,
+    known: HashSet<u64>,
+    queue: VecDeque<(u64, Source)>,
+    main_candidate: Option<u64>,
+    decode_failures: usize,
+    /// How each known start was found.
+    sources: HashMap<u64, Source>,
+    /// Exact function ends from .pdata / .eh_frame.
+    hint_end: HashMap<u64, u64>,
+    in_progress: HashSet<u64>,
+    depth: usize,
+}
+
+impl Engine<'_> {
+    fn seed(&mut self, addr: u64, src: Source) {
+        self.sources.entry(addr).or_insert(src);
+        if self.known.insert(addr) {
+            self.queue.push_back((addr, src));
+        }
+    }
+
+    /// Starts we trust enough to stop other functions from running into them.
+    /// Pointer and prologue guesses don't qualify: they can land mid-function.
+    fn is_reliable_start(&self, addr: u64) -> bool {
+        matches!(
+            self.sources.get(&addr),
+            Some(Source::Symbol | Source::Entry | Source::Unwind | Source::Call)
+        )
+    }
+
+    fn drain(&mut self) {
+        while let Some((addr, src)) = self.queue.pop_front() {
+            if self.a.functions.len() >= self.limits.max_functions {
+                self.a.warnings.push(format!(
+                    "stopped at {} functions",
+                    self.limits.max_functions
+                ));
+                self.queue.clear();
+                return;
+            }
+            if self.a.total_insns >= self.limits.max_total_insns {
+                self.a
+                    .warnings
+                    .push("instruction budget exhausted; results are partial".into());
+                self.queue.clear();
+                return;
+            }
+            self.function(addr, src);
+        }
+    }
+
+    fn fetch(&mut self, addr: u64) -> Option<Insn> {
+        let sec = self
+            .bin
+            .sections
+            .iter()
+            .find(|s| s.executable && s.size > 0 && addr >= s.addr && addr < s.addr + s.size)?;
+        let off = (sec.offset + (addr - sec.addr)) as usize;
+        let end = ((sec.offset + sec.size) as usize)
+            .min(self.data.len())
+            .min(off + 16);
+        let bytes = self.data.get(off..end)?;
+        let insn = self.dec.decode(bytes, addr, self.bitness);
+        if insn.is_none() {
+            self.decode_failures += 1;
+        }
+        insn
+    }
+
+    /// If `addr` is an import thunk (`[endbr] jmp [slot]`), the import index.
+    fn thunk_import(&mut self, addr: u64) -> Option<usize> {
+        let mut at = addr;
+        for _ in 0..2 {
+            let i = self.fetch(at)?;
+            match i.flow {
+                Flow::IndirectJump => {
+                    return i.mem_ref.and_then(|m| self.a.import_slots.get(&m).copied())
+                }
+                Flow::Next if i.mem_ref.is_none() => at += i.len as u64, // endbr64 / bnd prefix filler
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn is_noreturn_import(&self, idx: usize) -> bool {
+        NO_RETURN.contains(&self.bin.imports[idx].name.as_str())
+    }
+
+    fn function(&mut self, start: u64, source: Source) {
+        if self.a.functions.contains_key(&start) {
+            return;
+        }
+        let mut f = Function {
+            addr: start,
+            name: String::new(),
+            source,
+            end: start,
+            insn_count: 0,
+            calls: Vec::new(),
+            import_calls: Vec::new(),
+            thunk_of: None,
+            blocks: Vec::new(),
+            may_return: true,
+        };
+        self.in_progress.insert(start);
+        let range_end = self.hint_end.get(&start).copied();
+        let mut tail_targets: Vec<u64> = Vec::new();
+        let mut unresolved_indirect = false;
+        let mut insns: BTreeMap<u64, Insn> = BTreeMap::new();
+        // fall-through predecessor, for looking back from a jump (bounds check, table base)
+        let mut prev: HashMap<u64, u64> = HashMap::new();
+        let mut leaders: HashSet<u64> = HashSet::from([start]);
+        let mut no_succ: HashSet<u64> = HashSet::new(); // calls that never return
+        let mut tables: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut work = vec![start];
+        let mut last_code_lea: Option<u64> = None;
+
+        while let Some(addr) = work.pop() {
+            if insns.contains_key(&addr) || !self.bin.is_code(addr) {
+                continue;
+            }
+            // Never walk into another function's body start, or outside the exact
+            // range the unwind info gives us.
+            if addr != start
+                && (self.is_reliable_start(addr)
+                    || range_end.is_some_and(|e| addr < start || addr >= e))
+            {
+                continue;
+            }
+            if f.insn_count >= self.limits.max_insns_per_function {
+                self.a.warnings.push(format!(
+                    "function at {start:#x} truncated at {} instructions",
+                    f.insn_count
+                ));
+                break;
+            }
+            let Some(i) = self.fetch(addr) else { continue };
+            insns.insert(addr, i);
+            self.a.owner.entry(addr).or_insert(start);
+            f.insn_count += 1;
+            self.a.total_insns += 1;
+            f.end = f.end.max(addr + i.len as u64);
+            let next = addr + i.len as u64;
+            let slot_import = i.mem_ref.and_then(|m| self.a.import_slots.get(&m).copied());
+
+            // Data / address references (not the import slot itself, handled below).
+            if let (Some(m), None) = (i.mem_ref, slot_import) {
+                if self.bin.section_for_addr(m).is_some() {
+                    let code = self.bin.is_code(m);
+                    let kind = if i.is_lea || (code && i.flow == Flow::Next) {
+                        RefKind::Address
+                    } else {
+                        RefKind::Data
+                    };
+                    if !matches!(i.flow, Flow::IndirectCall | Flow::IndirectJump) || !code {
+                        self.a.xrefs.push(XRef {
+                            from: addr,
+                            func: start,
+                            to: m,
+                            kind,
+                        });
+                    }
+                    if i.is_lea && code && !insns.contains_key(&m) && m != start {
+                        last_code_lea = Some(m);
+                        self.seed(m, Source::Pointer);
+                    }
+                }
+            }
+
+            match i.flow {
+                Flow::Next => {
+                    prev.insert(next, addr);
+                    work.push(next);
+                }
+                Flow::CondJump => {
+                    prev.insert(next, addr);
+                    leaders.insert(next);
+                    work.push(next);
+                    if let Some(t) = i.target {
+                        leaders.insert(t);
+                        work.push(t);
+                    }
+                }
+                Flow::Jump => {
+                    if let Some(t) = i.target {
+                        // A jump to a known function, or backwards past our own start
+                        // (compilers lay functions out forward), is a tail call.
+                        let outside = range_end.is_some_and(|e| t < start || t >= e);
+                        let backwards = (t < start || outside) && self.bin.is_code(t);
+                        if backwards {
+                            self.seed(t, Source::Call);
+                        }
+                        let to_thunk = t != start && self.thunk_import(t).is_some();
+                        if to_thunk {
+                            self.seed(t, Source::Call);
+                        }
+                        if t != start
+                            && (backwards
+                                || to_thunk
+                                || self.is_reliable_start(t)
+                                || self.a.functions.contains_key(&t))
+                        {
+                            tail_targets.push(t);
+                            self.a.xrefs.push(XRef {
+                                from: addr,
+                                func: start,
+                                to: t,
+                                kind: RefKind::TailCall,
+                            });
+                            if !f.calls.contains(&t) {
+                                f.calls.push(t);
+                            }
+                        } else {
+                            leaders.insert(t);
+                            work.push(t);
+                        }
+                    }
+                }
+                Flow::Call => {
+                    let mut returns = true;
+                    if let Some(t) = i.target {
+                        self.a.xrefs.push(XRef {
+                            from: addr,
+                            func: start,
+                            to: t,
+                            kind: RefKind::Call,
+                        });
+                        if !f.calls.contains(&t) {
+                            f.calls.push(t);
+                        }
+                        if let Some(idx) = self.thunk_import(t) {
+                            returns = !self.is_noreturn_import(idx);
+                            if self.bin.imports[idx].name == "__libc_start_main" {
+                                self.main_candidate = self.main_candidate.or(last_code_lea);
+                            }
+                        } else if self.bin.is_code(t) {
+                            // Analyze the callee first so we know whether it returns.
+                            if !self.a.functions.contains_key(&t)
+                                && !self.in_progress.contains(&t)
+                                && self.depth < 48
+                            {
+                                self.known.insert(t);
+                                self.sources.entry(t).or_insert(Source::Call);
+                                self.depth += 1;
+                                self.function(t, Source::Call);
+                                self.depth -= 1;
+                            }
+                            returns = self.a.functions.get(&t).is_none_or(|g| g.may_return);
+                        }
+                        self.seed(t, Source::Call);
+                    }
+                    if returns {
+                        prev.insert(next, addr);
+                        work.push(next);
+                    } else {
+                        no_succ.insert(addr);
+                    }
+                }
+                Flow::IndirectCall => {
+                    let mut returns = true;
+                    if let (Some(idx), Some(m)) = (slot_import, i.mem_ref) {
+                        self.a.xrefs.push(XRef {
+                            from: addr,
+                            func: start,
+                            to: m,
+                            kind: RefKind::ImportCall,
+                        });
+                        let n = self.bin.imports[idx].display_name();
+                        if !f.import_calls.contains(&n) {
+                            f.import_calls.push(n);
+                        }
+                        returns = !self.is_noreturn_import(idx);
+                        if self.bin.imports[idx].name == "__libc_start_main" {
+                            self.main_candidate = self.main_candidate.or(last_code_lea);
+                        }
+                    }
+                    if returns {
+                        prev.insert(next, addr);
+                        work.push(next);
+                    } else {
+                        no_succ.insert(addr);
+                    }
+                }
+                Flow::IndirectJump => {
+                    if let (Some(idx), Some(m)) = (slot_import, i.mem_ref) {
+                        self.a.xrefs.push(XRef {
+                            from: addr,
+                            func: start,
+                            to: m,
+                            kind: RefKind::ImportJump,
+                        });
+                        if f.insn_count <= 2 {
+                            f.thunk_of = Some(idx);
+                        } else {
+                            let n = self.bin.imports[idx].display_name();
+                            if !f.import_calls.contains(&n) {
+                                f.import_calls.push(n);
+                            }
+                        }
+                    } else if let Some(jt) = self.jump_table(&insns, &prev, addr) {
+                        self.a.xrefs.push(XRef {
+                            from: addr,
+                            func: start,
+                            to: jt.table,
+                            kind: RefKind::Data,
+                        });
+                        for &t in &jt.targets {
+                            leaders.insert(t);
+                            work.push(t);
+                        }
+                        tables.insert(addr, jt.targets.clone());
+                        self.a.jump_tables.push(jt);
+                    } else {
+                        unresolved_indirect = true;
+                    }
+                }
+                Flow::Return | Flow::Stop => {}
+            }
+        }
+        self.in_progress.remove(&start);
+        if f.insn_count == 0 {
+            return; // not decodable: don't invent a function
+        }
+        f.blocks = build_blocks(&insns, &leaders, &no_succ, &tables);
+        f.may_return = match f.thunk_of {
+            Some(idx) => !self.is_noreturn_import(idx),
+            None => {
+                f.blocks.iter().any(|b| b.exit == BlockExit::Return)
+                    || unresolved_indirect
+                    || tail_targets.iter().any(|t| {
+                        self.in_progress.contains(t)
+                            || self.a.functions.get(t).is_none_or(|g| g.may_return)
+                    })
+            }
+        };
+        self.a.functions.insert(start, f);
+    }
+
+    /// Recognize a switch statement's jump table behind the register/memory
+    /// jump at `jmp_addr`, by looking back a few instructions for the table
+    /// base and the bounds check. Three layouts are understood:
+    ///
+    /// - gcc/clang PIC: `lea rdx,[T]; movsxd rax,[rdx+rax*4]; add rax,rdx; jmp rax`
+    ///   (entries are 32-bit offsets from T)
+    /// - MSVC x64: `lea rdx,[__ImageBase]; mov eax,[rdx+rcx*4+RVA]; add rax,rdx; jmp rax`
+    ///   (entries are RVAs)
+    /// - absolute: `jmp [T+rax*8]` or `mov eax,[T+eax*4]; jmp eax` (entries are pointers)
+    fn jump_table(
+        &self,
+        insns: &BTreeMap<u64, Insn>,
+        prev: &HashMap<u64, u64>,
+        jmp_addr: u64,
+    ) -> Option<JumpTable> {
+        let mut window = vec![*insns.get(&jmp_addr)?];
+        let mut at = jmp_addr;
+        while window.len() < 12 {
+            let Some(&p) = prev.get(&at) else { break };
+            window.push(*insns.get(&p)?);
+            at = p;
+        }
+        // The bounds check is required: without it we can't tell where the table ends.
+        let bound = window
+            .iter()
+            .find_map(|i| i.cmp_imm)
+            .filter(|&n| n < 4096)
+            .map(|n| n as usize + 1)?;
+        let word = if self.bitness == 64 { 8u8 } else { 4 };
+        let leas: Vec<u64> = window
+            .iter()
+            .filter(|i| i.is_lea)
+            .filter_map(|i| i.mem_ref)
+            .collect();
+        let image_base_lea = self.bin.image_base != 0 && leas.contains(&self.bin.image_base);
+
+        enum Kind {
+            Rel(u64),
+            Rva,
+            Abs,
+        }
+        let (table, kind, size) = window.iter().find_map(|i| {
+            let (disp, scale) = i.indexed?;
+            if image_base_lea && scale == 4 {
+                Some((self.bin.image_base.wrapping_add(disp), Kind::Rva, 4u64))
+            } else if scale == 4 && disp == 0 {
+                let base = leas
+                    .iter()
+                    .copied()
+                    .find(|&t| t != self.bin.image_base && self.bin.addr_to_offset(t).is_some())?;
+                Some((base, Kind::Rel(base), 4))
+            } else if scale == word && disp != 0 && self.bin.addr_to_offset(disp).is_some() {
+                Some((disp, Kind::Abs, u64::from(word)))
+            } else {
+                None
+            }
+        })?;
+
+        let section = self.bin.section_for_addr(jmp_addr)?;
+        let r = crate::reader::Reader::new(self.data, crate::reader::Endian::Little);
+        let mut targets = Vec::new();
+        for n in 0..bound as u64 {
+            let Some(off) = self.bin.addr_to_offset(table + n * size) else {
+                break;
+            };
+            let raw = match size {
+                8 => r.u64(off).ok(),
+                _ => r.u32(off).ok().map(u64::from),
+            };
+            let Some(raw) = raw else { break };
+            let t = match kind {
+                Kind::Rel(base) => base.wrapping_add(raw as u32 as i32 as i64 as u64),
+                Kind::Rva => self.bin.image_base.wrapping_add(raw),
+                Kind::Abs => raw,
+            };
+            if !section.contains_addr(t) || !self.bin.is_code(t) {
+                break;
+            }
+            targets.push(t);
+        }
+        (targets.len() >= 2).then_some(JumpTable {
+            jump: jmp_addr,
+            table,
+            targets,
+        })
+    }
+
+    fn prologue_candidates(&self) -> Vec<u64> {
+        let pats: &[&[u8]] = if self.bitness == 64 {
+            &[
+                &[0xf3, 0x0f, 0x1e, 0xfa],
+                &[0x55, 0x48, 0x89, 0xe5],
+                &[0x55, 0x48, 0x8b, 0xec],
+            ]
+        } else {
+            &[
+                &[0xf3, 0x0f, 0x1e, 0xfb],
+                &[0x55, 0x89, 0xe5],
+                &[0x55, 0x8b, 0xec],
+            ]
+        };
+        let mut out = Vec::new();
+        for s in self
+            .bin
+            .sections
+            .iter()
+            .filter(|s| s.executable && s.size > 0)
+        {
+            let start = s.offset as usize;
+            let end = ((s.offset + s.size) as usize).min(self.data.len());
+            let Some(bytes) = self.data.get(start..end) else {
+                continue;
+            };
+            for i in 0..bytes.len() {
+                // Functions start after padding or the previous function's ret.
+                let after_gap = i == 0 || matches!(bytes[i - 1], 0xcc | 0x90 | 0xc3 | 0x00);
+                if !after_gap || !pats.iter().any(|p| bytes[i..].starts_with(p)) {
+                    continue;
+                }
+                let addr = s.addr + i as u64;
+                if !self.known.contains(&addr) && !self.a.owner.contains_key(&addr) {
+                    out.push(addr);
+                    if out.len() >= 100_000 {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn finish_names(&mut self) {
+        let pe = self.bin.format == crate::binary::Format::Pe;
+        let main = self.main_candidate;
+        for f in self.a.functions.values_mut() {
+            if let Some(s) = self
+                .bin
+                .symbols
+                .iter()
+                .find(|s| s.addr == f.addr && s.is_function)
+            {
+                f.name = s.name.clone();
+            } else if let Some(idx) = f.thunk_of {
+                let n = self.bin.imports[idx].display_name();
+                f.name = if pe {
+                    format!("j_{n}")
+                } else {
+                    format!("{n}@plt")
+                };
+            } else if Some(f.addr) == main {
+                f.name = "main".into();
+            } else {
+                f.name = format!("sub_{:x}", f.addr);
+            }
+        }
+    }
+}
+
+/// A resolved `xrefs --to` target.
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub start: u64,
+    pub end: u64,
+    pub label: String,
+}
+
+/// Turn user text into address ranges: a number, a function or symbol name,
+/// an import name (resolved to its slot), or text found in a string.
+pub fn resolve_query(bin: &Binary, data: &[u8], an: &Analysis, query: &str) -> Vec<Target> {
+    let num = {
+        let q = query.trim();
+        match q.strip_prefix("0x").or_else(|| q.strip_prefix("0X")) {
+            Some(h) => u64::from_str_radix(h, 16).ok(),
+            None => q.parse::<u64>().ok(),
+        }
+    };
+    if let Some(a) = num {
+        return vec![Target {
+            start: a,
+            end: a + 1,
+            label: format!("address {a:#x}"),
+        }];
+    }
+    if let Some(f) = an.function_named(query) {
+        return vec![Target {
+            start: f.addr,
+            end: f.addr + 1,
+            label: format!("function {}", f.name),
+        }];
+    }
+    let imps: Vec<Target> = bin
+        .imports
+        .iter()
+        .filter(|i| i.name == query || i.display_name() == query)
+        .filter_map(|i| {
+            i.slot.map(|s| Target {
+                start: s,
+                end: s + 1,
+                label: format!("import {}", i.display_name()),
+            })
+        })
+        .collect();
+    if !imps.is_empty() {
+        // Thunks that jump to the import count too: callers usually call the thunk.
+        let mut all = imps.clone();
+        for f in an.functions.values().filter(|f| f.thunk_of.is_some()) {
+            if imps
+                .iter()
+                .any(|t| bin.imports[f.thunk_of.unwrap()].slot == Some(t.start))
+            {
+                all.push(Target {
+                    start: f.addr,
+                    end: f.addr + 1,
+                    label: format!("thunk {}", f.name),
+                });
+            }
+        }
+        return all;
+    }
+    if let Some(s) = bin.symbol_named(query) {
+        return vec![Target {
+            start: s.addr,
+            end: s.addr + s.size.max(1),
+            label: format!("symbol {}", s.name),
+        }];
+    }
+    // Text inside strings.
+    let needle = query.to_lowercase();
+    crate::strings::find(
+        data,
+        0,
+        crate::strings::Options {
+            min_len: 3,
+            ..Default::default()
+        },
+    )
+    .into_iter()
+    .filter(|s| s.text.to_lowercase().contains(&needle))
+    .filter_map(|s| {
+        let addr = bin.offset_to_addr(s.offset)?;
+        let bytes = s.text.len() as u64
+            * if s.encoding == crate::strings::Encoding::Utf16Le {
+                2
+            } else {
+                1
+            };
+        Some(Target {
+            start: addr,
+            end: addr + bytes,
+            label: format!("string \"{}\"", s.text),
+        })
+    })
+    .take(50)
+    .collect()
+}
+
+/// Split a function's instructions into basic blocks and connect them.
+fn build_blocks(
+    insns: &BTreeMap<u64, Insn>,
+    leaders: &HashSet<u64>,
+    no_succ: &HashSet<u64>,
+    tables: &HashMap<u64, Vec<u64>>,
+) -> Vec<Block> {
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut cur: Option<Block> = None;
+    let mut expected = None; // address right after the previous instruction
+    for (&addr, i) in insns {
+        let next = addr + i.len as u64;
+        if cur.is_some() && (leaders.contains(&addr) || expected != Some(addr)) {
+            // Previous block ran into a leader (or a gap) without branching.
+            let mut b = cur.take().unwrap();
+            if expected == Some(addr) {
+                b.succs.push(addr);
+            }
+            blocks.push(b);
+        }
+        let b = cur.get_or_insert(Block {
+            start: addr,
+            end: addr,
+            insn_count: 0,
+            succs: Vec::new(),
+            exit: BlockExit::FallThrough,
+        });
+        b.end = next;
+        b.insn_count += 1;
+        expected = Some(next);
+        let inside = |a: u64| insns.contains_key(&a);
+        let exit = match i.flow {
+            Flow::CondJump => {
+                if let Some(t) = i.target.filter(|&t| inside(t)) {
+                    b.succs.push(t);
+                }
+                if inside(next) && !b.succs.contains(&next) {
+                    b.succs.push(next);
+                }
+                Some(BlockExit::CondJump)
+            }
+            Flow::Jump => match i.target.filter(|&t| inside(t)) {
+                Some(t) => {
+                    b.succs.push(t);
+                    Some(BlockExit::Jump)
+                }
+                None => Some(BlockExit::Leave),
+            },
+            Flow::IndirectJump => match tables.get(&addr) {
+                Some(ts) => {
+                    for &t in ts {
+                        if inside(t) && !b.succs.contains(&t) {
+                            b.succs.push(t);
+                        }
+                    }
+                    Some(BlockExit::Switch)
+                }
+                None => Some(BlockExit::Leave),
+            },
+            Flow::Return => Some(BlockExit::Return),
+            Flow::Stop => Some(BlockExit::Leave),
+            Flow::Call | Flow::IndirectCall if no_succ.contains(&addr) => Some(BlockExit::Leave),
+            _ => None,
+        };
+        if let Some(e) = exit {
+            let mut b = cur.take().unwrap();
+            b.exit = e;
+            blocks.push(b);
+            expected = None;
+        }
+    }
+    if let Some(mut b) = cur {
+        b.exit = BlockExit::Leave; // ran off the end of decodable code
+        blocks.push(b);
+    }
+    blocks
+}

@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "What the rekit window may do: its own commands, file/folder pickers, and drag and drop.",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:allow-open", "dialog:allow-message"]
+}

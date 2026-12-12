@@ -1,0 +1,92 @@
+# Builds, tests and packages rekit on Windows, then publishes the installer.
+#   - Every push to main and every pull request: build + test + installer (downloadable artifact)
+#   - A tag like v0.5.0: the same, and the installer is attached to a GitHub Release
+#   - Or run it by hand: Actions > windows-installer > Run workflow
+name: windows-installer
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # only used to attach the installer to a release on tags
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-cargo-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+
+      - name: Build the built-in decompiler (engine/, MSVC)
+        run: cargo build --release --manifest-path engine/Cargo.toml
+
+      - name: Build the rekit window (desktop/, Tauri)
+        run: cargo build --release --manifest-path desktop/Cargo.toml
+
+      - name: Test (with the disassembler)
+        run: cargo test --release --features disasm
+
+      - name: Build rekit.exe
+        run: cargo build --release --features disasm
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          ./target/release/rekit.exe version
+          ./target/release/rekit.exe info ./target/release/rekit.exe
+          ./target/release/rekit.exe functions ./target/release/rekit.exe --limit 5
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        shell: pwsh
+        run: ./installer/build.ps1 -SkipBuild
+
+      - name: Test the installer (silent install, run, uninstall)
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem installer/output/*-setup-x64.exe | Select-Object -First 1
+          $dir = Join-Path $env:RUNNER_TEMP 'rekit-install'
+          Start-Process $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/CURRENTUSER', "/DIR=$dir", '/TASKS=addtopath' -Wait
+          & (Join-Path $dir 'rekit.exe') version
+          if ($LASTEXITCODE -ne 0) { throw 'installed rekit.exe does not run' }
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if ($userPath -notlike "*$dir*") { throw 'PATH entry was not added' }
+          Start-Process (Join-Path $dir 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES' -Wait
+          Start-Sleep -Seconds 3
+          if (Test-Path (Join-Path $dir 'rekit.exe')) { throw 'uninstall left rekit.exe behind' }
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if ($userPath -like "*$dir*") { throw 'uninstall left the PATH entry behind' }
+          Write-Host 'install, run, PATH, uninstall: all OK'
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: rekit-windows-installer
+          path: |
+            installer/output/*.exe
+            installer/output/*.sha256
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            installer/output/*.exe
+            installer/output/*.sha256

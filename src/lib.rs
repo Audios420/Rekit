@@ -1,0 +1,68 @@
+//! rekit: a small reverse engineering toolkit.
+//!
+//! Layers, bottom up:
+//! - [`reader`]: bounds-checked reads over untrusted bytes
+//! - [`binary`]: PE and ELF parsers producing one format-neutral [`binary::Binary`]
+//! - [`strings`]: ASCII / UTF-16 string extraction
+//! - [`decode`]: the instruction-decoder interface analysis is written against
+//! - [`analysis`]: function discovery, call graph, cross-references
+//! - [`decompile`]: Ghidra (headless) and ILSpy integration
+//! - [`batch`]: unattended runs over many files, governed by a rules file
+//! - [`serve`]: the web UI on http://localhost
+//! - [`disasm`]: x86 disassembly (feature `disasm`)
+//! - [`json`]: dependency-free JSON writer and parser
+//! - [`project`]: your renames and comments, saved beside the binary
+
+pub mod analysis;
+pub mod batch;
+pub mod binary;
+pub mod decode;
+pub mod decompile;
+pub mod disasm;
+pub mod export;
+pub mod hash;
+pub mod json;
+pub mod mcp;
+pub mod project;
+pub mod reader;
+pub mod serve;
+pub mod strings;
+
+/// Classic hexdump lines: offset, 16 hex bytes, ASCII column.
+pub fn hexdump(data: &[u8], base: u64) -> Vec<String> {
+    data.chunks(16)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let mut hex = String::with_capacity(49);
+            for (j, b) in chunk.iter().enumerate() {
+                if j == 8 {
+                    hex.push(' ');
+                }
+                hex.push_str(&format!("{b:02x} "));
+            }
+            let ascii: String = chunk
+                .iter()
+                .map(|&b| {
+                    if (0x20..=0x7e).contains(&b) {
+                        b as char
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
+            format!("{:08x}  {:<49} |{}|", base + (i as u64) * 16, hex, ascii)
+        })
+        .collect()
+}
+
+/// The decoder this build ships with, if any (`--features disasm`).
+pub fn default_decoder() -> Option<Box<dyn decode::InsnDecoder>> {
+    #[cfg(feature = "disasm")]
+    {
+        Some(Box::new(decode::IcedDecoder))
+    }
+    #[cfg(not(feature = "disasm"))]
+    {
+        None
+    }
+}

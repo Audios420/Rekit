@@ -1,0 +1,72 @@
+rekit: getting started on Windows
+=================================
+
+Open a terminal
+---------------
+Start menu > rekit > "rekit command prompt". If you chose "Add rekit to PATH"
+during setup, any new Command Prompt, PowerShell or Windows Terminal works too.
+
+Look at one program
+-------------------
+  rekit info "C:\Games\MyGame\MyGame.exe"
+  rekit strings MyGame.exe --grep score
+  rekit functions MyGame.exe --sort size
+  rekit disasm MyGame.exe --at entry --until-ret
+
+  rekit help          lists every command and option
+
+The rekit window
+----------------
+Start menu > rekit. Drop a program on it, or click to browse. Pick a function on
+the left; switch between Decompile, Disassembly, Graph and Hex in the middle;
+rename it and add a comment on the right. Automatic (in the menu bar) runs
+many files at once.
+
+Recover code
+------------
+  .NET or Unity games (rekit info says ".NET assembly"):
+    dotnet tool install --global ilspycmd
+    rekit decompile MyGame.exe --out MyGame_src
+
+  Native C/C++ games: decompiling is built in (Ghidra's decompiler engine, no Java):
+    rekit decompile MyGame.exe --at main
+  Full Ghidra is optional (needs a 64-bit JDK 25); if it's installed rekit uses it:
+    rekit decompile MyGame.exe --ghidra "C:\Tools\ghidra_12.2_PUBLIC" --at main
+
+  Source you can build and test (either kind):
+    rekit export MyGame.exe --out MyGame_src
+  Then open MyGame_src\BUILD_REPORT.md. .NET: "dotnet build" in MyGame_src\src.
+  Native: needs a C compiler (LLVM from llvm.org, or MSYS2), then "make run".
+
+Get help from an AI (Claude Code, Claude Desktop, Cursor, Codex...)
+--------------------------------------------------------------------
+  rekit mcp --print-config --root "C:\Games\MyOldGame"
+prints the one-line setup for each AI tool. For Claude Code:
+  claude mcp add rekit -- rekit mcp --root "C:\Games\MyOldGame"
+The AI can then run rekit itself, but only on files inside that folder.
+
+Automatic analysis in your browser
+----------------------------------
+Start menu > rekit > "rekit Automatic (web page)", or in a terminal:
+  rekit serve --open
+It opens http://localhost:8080. Only this computer can reach it, and dropped
+files are read by your browser, not uploaded. Close the window to stop it.
+
+Analyze many files automatically (command line)
+-----------------------------------------------
+  mkdir %USERPROFILE%\rekit-work
+  cd %USERPROFILE%\rekit-work
+  rekit batch init
+  (copy your .exe files into the inbox folder)
+  rekit batch plan
+  rekit batch run
+
+Results go in the runs folder: summary.md, audit.jsonl and each step's output.
+
+Notes
+-----
+- Windows SmartScreen may warn about an unknown publisher, because this build
+  isn't code-signed. Choose "More info" > "Run anyway" if you built it yourself.
+- Uninstall from Settings > Apps, or Start menu > rekit > Uninstall rekit.
+  The PATH entry is removed too.
+- Only analyze software you wrote, own, or are authorized to examine.

@@ -1,0 +1,8 @@
+base	0x0
+probe	0x1060	f30f1efa
+timeout	30
+func	0x1149	add_points
+func	0x1168	-
+func	0x1190	-
+func	0x9999	-
+name	0x1168	dup

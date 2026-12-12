@@ -1,0 +1,91 @@
+# Roadmap
+
+## v0.1: inspect (done)
+- [x] PE / PE32+ and ELF32/64 parsing, hostile-input safe
+- [x] info, sections, imports, symbols, strings, hexdump, `--json`
+- [x] Build hints: .NET, Unity, UPX, Python runtime, VB6, Go, DWARF, stripped
+- [x] x86/x86-64 disassembly behind the `disasm` feature
+
+## v0.2: understand code (done)
+- [x] Import slots (PE IAT, ELF GOT via relocations); calls named `KERNEL32!ExitProcess`
+- [x] Recursive-descent function discovery with tail calls and no-return imports
+- [x] Import thunks / PLT stubs named; `main` found in stripped glibc binaries
+- [x] PE x64 `.pdata` function starts; prologue scan for uncalled functions
+- [x] Cross-references to functions, imports, strings and addresses
+- [x] `functions`, `xrefs`, `callgraph` (text / JSON / Graphviz) commands
+- [x] PE resources: moved to v0.3
+
+## v0.3: structure (done)
+- [x] ELF `.eh_frame` function ranges (all 188 of ls's FDEs, 2,345 of bash's)
+- [x] Jump tables: gcc/clang PIC, MSVC RVA, absolute pointers; bounds check required
+- [x] No-return inference for internal functions; exact unwind ranges limit the walk
+- [x] Basic blocks and control-flow graphs; `rekit cfg` (text / JSON / Graphviz with disassembly)
+- [x] Project file `FILE.rekit.json`: `rename`, `comment`, `notes`, applied everywhere
+- [x] PE version info (ProductName, CompanyName, FileVersion...) in `info`
+- [ ] Moved to v0.4: Mach-O; other PE resources (icons, embedded files)
+
+## v0.4: decompile (done)
+- [x] `rekit decompile`: Ghidra headless for native code, ilspycmd for .NET (auto-selected)
+- [x] Cached Ghidra project per binary: import/analyze once, then read-only runs in seconds
+- [x] rekit's names and your renames applied in Ghidra before decompiling
+- [x] Address-offset detection (probe bytes) for files Ghidra rebases
+- [x] `--all --out DIR`: one .c per function plus index.json; .NET `--out` writes a C# project
+- [x] Timeouts, tool discovery (flags, env vars, PATH, common install folders), clear errors
+- [ ] Python: detect PyInstaller archives, extract .pyc
+
+## v0.5: batch mode (done)
+- [x] `rekit batch init | plan | run`, ported from the REA automation kit
+- [x] JSON rules: pipelines per file type, read-only allowlist, external tools gated
+- [x] Steps as isolated subprocesses with deadlines; foreach with pattern-checked values
+- [x] Audit log, summaries, per-step JSON outputs, skip-finished state, run lock
+- [x] SHA-256 file identity (dependency-free)
+
+## v0.5.1: Windows installer (done)
+- [x] Inno Setup installer: per-user or all-users install, optional PATH entry, Start menu shortcuts, clean uninstall
+- [x] `installer/build.ps1` (local build) and a GitHub Actions workflow that builds, tests, packages and test-installs
+- [x] Fix: decompile passed `\\?\` paths on Windows (now plain absolute paths)
+
+## v0.5.2: localhost web page (done)
+- [x] `rekit serve [--port N] [--open]`: the Automatic page on http://localhost (127.0.0.1 only)
+- [x] Start menu shortcut "rekit Automatic (web page)"
+- [ ] Next: let the page call rekit itself (functions, batch, decompile) through a local API
+
+## v0.6: source you can build (done)
+- [x] `rekit export FILE --out DIR`: decompiled code as a project that compiles and runs
+- [x] .NET: ILSpy C# project (.csproj), checked with `dotnet build` when the SDK is installed
+- [x] Native: `ghidra.h` (every Ghidra type and CONCAT/SUB/ZEXT/SEXT/CARRY macro), `globals.h`/`globals.c` for DAT_/PTR_/s_ placeholders, `types.h` for unknown structs, `functions.h` prototypes, one .c per function
+- [x] Start-up/CRT code and import thunks left out; `main` becomes `original_main`, called from `app/main.c`
+- [x] Per-function compile check (gcc or clang, flags probed for gcc 14 / clang 16+ strictness) and BUILD_REPORT.md
+- [x] Makefile (`make run`, `make test`) and CMakeLists.txt that build only what compiles, plus a test harness
+- [ ] Next: copy initial values of DAT_ globals from the file's data sections; recover struct fields from Ghidra's data types
+
+## v0.7: AI assistants (done)
+- [x] `rekit mcp`: MCP server over stdio for Claude Code, Claude Desktop, Cursor, Codex, Gemini CLI...
+- [x] 16 tools: info, sections, imports, symbols, strings, functions, disasm, xrefs, callgraph, cfg, hexdump, decompile, notes, rename, comment, export
+- [x] Folder allowlist (`--root`), argument checking, per-call timeouts, output cap; `--print-config` setup snippets
+- [ ] Next: MCP prompts ("explain this function", "find the save-file format"); let the web page talk to an AI
+
+## v0.8: the rekit window (done)
+- [x] Desktop app (Tauri) in the dark, blue-accent style: Start, Workspace, Automatic
+- [x] Decompile / Disassembly / Graph / Hex views, inspector with rename and comment, callers and callees, go-to
+- [x] Automatic runs with per-file results and a summary.md; Settings for Ghidra and ilspycmd
+- [x] Installed with a Start menu entry; runs the bundled rekit CLI for every step
+- [ ] Next: graph layout with real edges, tabs for several open files, live log of long Ghidra runs
+
+## v0.9: built-in decompiler (done)
+- [x] Ghidra's C++ decompiler engine compiled into `rekit-decomp` (engine/): no Java, no Ghidra install
+- [x] rekit hands it sections, functions, renames, imports, globals and strings; Ghidra type names in the output
+- [x] Default for native x86/x64 when Ghidra isn't installed; `--with builtin|ghidra`; used by decompile, export, the window, MCP
+- [x] x86/x64 SLEIGH specs compiled with Ghidra's SLEIGH compiler; Apache 2.0 notices shipped
+- [ ] Next: prototypes for common Windows/libc imports; ARM specs; jump-table hints from rekit's own analysis
+
+## Later
+- [ ] Code-sign the Windows build (removes the SmartScreen warning)
+- [ ] Mach-O parsing (headers, segments, symbols, dyld imports)
+- [ ] Switch tables without an immediate bounds check; computed gotos
+- [ ] Other PE resources (icons, embedded files)
+
+## v0.5: interface
+- [ ] `rekit serve`: local HTTP + JSON API
+- [x] Tauri desktop app (v0.8)
+- [x] MCP server so an AI agent can drive rekit's commands (v0.7)
