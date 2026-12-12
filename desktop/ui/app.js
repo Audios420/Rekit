@@ -136,7 +136,7 @@ async function loadTools() {
 async function browse(multiple) {
   if (!T) return null;
   return T.dialog.open({ multiple, directory: false, title: multiple ? 'Files to analyze' : 'Open a program',
-    filters: [{ name: 'Programs', extensions: ['exe', 'dll', 'so', 'elf', 'bin', 'out'] }, { name: 'All files', extensions: ['*'] }] });
+    filters: [{ name: 'Programs', extensions: ['exe', 'dll', 'so', 'elf', 'bin', 'out', 'jar', 'class', 'pyc', 'zip', 'love'] }, { name: 'All files', extensions: ['*'] }] });
 }
 
 // ------------------------------------------------------------ opening a file
@@ -504,6 +504,112 @@ async function exportSource() {
   toast(`${esc(line)} See BUILD_REPORT.md.`, { label: 'Open folder', run: () => invoke('open_folder', { path: out }) });
 }
 
+// ------------------------------------------------------------ recover source
+// Drop a program, see what it is and how close its source can come back, then
+// `rekit recover` writes the source to a folder (FILE-source next to it by default).
+const R = { file: null, det: null, out: null, running: false };
+const FIDELITY = {
+  original: ['Original source', 'ok'],
+  'near-original': ['Near-original source', 'ok'],
+  reconstruction: ['Reconstructed C, not the original', 'warn'],
+  none: ['No source', 'bad'],
+};
+
+async function startRecover(path) {
+  if (!path) return;
+  R.file = path; R.det = null; R.out = null;
+  $('#recover').hidden = false;
+  $('#rec-kind').textContent = '…';
+  $('#rec-open').hidden = true;
+  $('#rec-where').hidden = false;
+  $('#rec-run').hidden = false;
+  $('#rec-run').disabled = true;
+  $('#rec-foot').textContent = '';
+  $('#rec-body').innerHTML = `<div class="more"><span class="spinner"></span>Looking at ${esc(baseName(path))}…</div>`;
+  try {
+    R.det = await runJson(['recover', path, '--detect', ...toolArgs()], 'Identifying');
+  } catch (e) {
+    $('#rec-body').innerHTML = placeholder('rekit could not read this file', esc(e.message));
+    $('#rec-kind').textContent = 'unknown';
+    return;
+  }
+  renderRecoverPlan();
+}
+
+function fidelityHtml(key, explain) {
+  const [label, cls] = FIDELITY[key] || [key, ''];
+  return `<div class="fidelity"><b class="${cls}">${esc(label)}</b><span class="muted small">${esc(explain)}</span></div>`;
+}
+
+function renderRecoverPlan() {
+  const d = R.det;
+  $('#rec-kind').textContent = d.language || 'unknown';
+  const needs = (d.needs || []).map((n) => `<span class="small">${n.found ? '<span class="ok">✓</span>' : '<span class="warn">✗</span>'} ${esc(n.tool)}${n.found ? '' : ' <span class="warn">not installed</span>'}</span>`).join('');
+  const notes = (d.notes || []).map((n) => `<li>${esc(n)}</li>`).join('');
+  const missing = (d.needs || []).some((n) => !n.found);
+  const where = R.out ? esc(R.out) : `${esc(stemOf(R.file))}-source, next to the file`;
+  $('#rec-body').innerHTML = `
+    <div><span class="mono strong">${esc(baseName(R.file))}</span><div class="muted small">${esc(d.what)}</div></div>
+    ${fidelityHtml(d.fidelity, d.explain)}
+    ${needs ? `<div class="needs"><h2 class="label">NEEDS</h2>${needs}</div>` : ''}
+    ${missing ? '<p class="small warn">rekit still pulls out everything it can without the missing tool, and RECOVERY.md says how to add it.</p>' : ''}
+    ${notes ? `<ul class="small muted">${notes}</ul>` : ''}
+    <p class="small muted">Writes to <span class="mono">${where}</span>.</p>`;
+  const can = d.kind !== 'unknown' && d.kind !== 'unity-il2cpp';
+  $('#rec-run').disabled = !can;
+  $('#rec-foot').textContent = can ? '' : 'Nothing to recover from this file.';
+}
+
+async function runRecover() {
+  if (!R.file || !R.det || R.running) return;
+  R.running = true;
+  $('#rec-run').disabled = true;
+  $('#rec-where').hidden = true;
+  const slow = R.det.kind === 'native' ? ' Native code decompiles every function, so this can take a while.' : '';
+  $('#rec-body').insertAdjacentHTML('beforeend', `<div class="more" id="rec-spin"><span class="spinner"></span>Recovering…${esc(slow)}</div>`);
+  const args = ['recover', R.file, '--json', ...(R.det.kind === 'native' ? nativeArgs() : toolArgs())];
+  if (R.out) args.push('--out', R.out);
+  const r = await run(args, 'Recovering source');
+  R.running = false;
+  $('#rec-spin')?.remove();
+  if (!r.ok) {
+    $('#rec-body').insertAdjacentHTML('beforeend', `<p class="bad small">${esc(errorOf(r))}</p>`);
+    $('#rec-run').disabled = false;
+    $('#rec-where').hidden = false;
+    return;
+  }
+  let j = {}; try { j = JSON.parse(r.stdout); } catch { /* text output */ }
+  R.out = j.dir || R.out;
+  renderRecoverResult(j);
+}
+
+function renderRecoverResult(j) {
+  const res = j.result;
+  const ex = (j.export || [])[0];
+  let counts = '';
+  if (res) {
+    const c = (n, label, cls) => (n ? `<span class="chip ${cls || ''}">${n} ${label}</span>` : '');
+    counts = c(res.original, 'original', 'chip-blue') + c(res.verified, 'verified', 'chip-blue') + c(res.ok, 'decompiled') + c(res.partial, 'partly') + c(res.failed, 'failed') + c(res.extracted, 'extracted only');
+  } else if (ex) {
+    counts = ex.language === 'csharp'
+      ? `<span class="chip chip-blue">C# project</span>${ex.builds != null ? `<span class="chip">${ex.builds ? 'builds' : 'build errors: see BUILD_REPORT.md'}</span>` : ''}`
+      : `<span class="chip chip-blue">${ex.functions ?? '?'} functions</span>${ex.compile != null ? `<span class="chip">${ex.compile} compile</span>` : ''}`;
+  }
+  const items = (res?.items || []).slice(0, 300).map((i) => `<div class="rec-row"><span class="mono">${esc(i.name)}</span><span class="${i.status === 'failed' ? 'bad' : i.status === 'partial' ? 'warn' : i.status === 'extracted' ? 'muted' : 'ok'}">${esc(i.status)}</span>${i.note ? `<span class="dt">${esc(i.note)}</span>` : ''}</div>`).join('');
+  const steps = (j.next_steps || []).map((s) => `<li>${esc(s)}</li>`).join('');
+  $('#rec-body').innerHTML = `
+    <div><span class="mono strong">${esc(baseName(R.file))}</span><div class="muted small">${esc(j.what)}</div></div>
+    ${fidelityHtml(j.fidelity, j.explain)}
+    <div class="rec-counts">${counts}</div>
+    ${items ? `<div class="rec-list">${items}</div>` : ''}
+    ${steps ? `<div><h2 class="label">NEXT STEPS</h2><ul class="small">${steps}</ul></div>` : ''}
+    <p class="small muted">Written to <span class="mono">${esc(j.dir)}</span>. RECOVERY.md there explains what's what.</p>`;
+  $('#rec-run').hidden = true;
+  $('#rec-open').hidden = false;
+  $('#rec-foot').textContent = '';
+  addRecent(R.file, `source recovered · ${j.language || ''}`);
+}
+
 // ------------------------------------------------------------ automatic
 const STEPS = [
   ['info', 'Identify', 'Format, compiler, .NET or native'],
@@ -610,6 +716,9 @@ async function act(a) {
   if (a === 'open') { const p = await browse(false); if (p) openFile(p); }
   else if (a === 'close') { S = blank(); show('start'); renderRecent(); updateNotesStatus(); }
   else if (a === 'export') exportSource();
+  else if (a === 'recover') { const p = await browse(false); if (p) startRecover(p); }
+  else if (a === 'recover-open') { if (S.file) startRecover(S.file); }
+  else if (a === 'recover-close') { if (!R.running) $('#recover').hidden = true; else toast('Still recovering. Wait for it to finish.'); }
   else if (a.startsWith('view:')) { S.view = a.slice(5); renderView(); }
   else if (a === 'reload') { if (S.file) openFile(S.file); }
   else if (a === 'settings') openSettings();
@@ -641,6 +750,14 @@ function wire() {
   $('#filter').addEventListener('input', (e) => { S.filter = e.target.value; renderSide(); });
   $('#goto').addEventListener('keydown', (e) => { if (e.key === 'Enter') { goTo(e.target.value); e.target.select(); } });
   $('#drop').onclick = () => act('open');
+  $('#recover-drop').onclick = () => act('recover');
+  $('#rec-run').onclick = runRecover;
+  $('#rec-open').onclick = () => R.out && invoke('open_folder', { path: R.out });
+  $('#rec-where').onclick = async () => {
+    if (!T) return;
+    const dir = await T.dialog.open({ directory: true, title: 'Where should the source go?' });
+    if (dir) { R.out = dir.replace(/[\\/]$/, '') + sep + stemOf(R.file) + '-source'; renderRecoverPlan(); }
+  };
   $('#save').onclick = saveNames;
   $('#revert').onclick = () => { const f = S.functions.find((x) => x.addr === S.sel); if (f) fillInspector(f); };
   $('#in-name').addEventListener('keydown', (e) => { if (e.key === 'Enter') saveNames(); });
@@ -663,7 +780,7 @@ function wire() {
     const typing = /INPUT|TEXTAREA/.test(document.activeElement?.tagName);
     if (e.ctrlKey && e.key.toLowerCase() === 'o') { e.preventDefault(); act('open'); }
     else if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#goto').focus(); $('#goto').select(); }
-    else if (e.key === 'Escape') { closeMenus(); if (!$('#settings').hidden) $('#settings').hidden = true; else if (!$('#auto').hidden) act('auto-close'); }
+    else if (e.key === 'Escape') { closeMenus(); if (!$('#settings').hidden) $('#settings').hidden = true; else if (!$('#recover').hidden) act('recover-close'); else if (!$('#auto').hidden) act('auto-close'); }
     else if (!typing && S.file && ['1', '2', '3', '4'].includes(e.key)) { S.view = ['c', 'asm', 'cfg', 'hex'][+e.key - 1]; renderView(); }
   });
 
@@ -671,11 +788,21 @@ function wire() {
   if (T?.webview?.getCurrentWebview) {
     T.webview.getCurrentWebview().onDragDropEvent((ev) => {
       const p = ev.payload;
-      const target = !$('#auto').hidden ? $('#auto-drop') : $('#drop');
+      // On the Start screen, the zone under the pointer decides: take apart, or recover source.
+      let target = $('#drop');
+      if (!$('#auto').hidden) target = $('#auto-drop');
+      else if (!$('#start').hidden && p.position) {
+        const r = window.devicePixelRatio || 1;
+        const el = document.elementFromPoint(p.position.x / r, p.position.y / r);
+        if (el?.closest('#recover-drop')) target = $('#recover-drop');
+      }
+      $$('.dropzone.over').forEach((z) => { if (z !== target) z.classList.remove('over'); });
       if (p.type === 'enter' || p.type === 'over') target.classList.add('over');
       else target.classList.remove('over');
       if (p.type === 'drop' && p.paths?.length) {
         if (!$('#auto').hidden) addAutoFiles(p.paths);
+        else if (!$('#recover').hidden && !R.running) startRecover(p.paths[0]);
+        else if (target.id === 'recover-drop') startRecover(p.paths[0]);
         else openFile(p.paths[0]);
       }
     });

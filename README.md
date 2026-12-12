@@ -183,6 +183,48 @@ Full Ghidra and ILSpy, when you want them:
 
 `rekit info` tells you which one your file needs.
 
+## Getting the source back (drop in a file)
+
+```
+rekit recover mygame.exe            # writes mygame-source/ next to it
+rekit recover mygame.exe --detect   # only say what it is and what you'd get
+```
+
+In the window: drop the file on **Get the source back** on the Start screen (or File ›
+Recover source…). rekit works out what the program was made with and takes the right path:
+
+| What the file is | What comes back | How close |
+|---|---|---|
+| .NET (C#, VB.NET, XNA, MonoGame) | C# project via ILSpy | near-original |
+| Unity (Mono): `Game.exe` + `Game_Data/Managed` | C# project per game DLL via ILSpy | near-original |
+| PyInstaller .exe, py2exe zip, .pyc | `.py` files via uncompyle6 / decompyle3 / pycdc | near-original, **verified** per module when the matching Python is installed |
+| Java .jar / .class, or a jar wrapped in an .exe (Launch4j) | `.java` files via Vineflower or CFR | near-original |
+| Scripts packed into an .exe or zip (LÖVE `.love`, Lua, JS, Python source) | the files themselves | original |
+| Native C/C++, VB6 native, Delphi, Go… | C project via the built-in decompiler (as `export`) | reconstruction |
+| Unity IL2CPP | nothing to recover as C#; says what to use instead | — |
+
+Every run writes `RECOVERY.md`: what the file was, how close the result is to what was
+written, a line per module or class (verified / ok / partial / failed), and what to install
+or try next. Library code (Python's standard library, pygame...) is saved as bytecode in
+`pyc/lib/` but not decompiled unless you add `--all`; bundled data files land in `files/`.
+
+**Verified** means rekit recompiled the recovered Python with the same Python version and
+got exactly the original bytecode back. Decompilers can be confidently wrong (a `while`
+that comes back as an `if`), so a module that only says **ok** was not checked. Install
+the Python version the game used (`py -3.8` on Windows, or `python3.8`) and recover again
+to check it.
+
+What each path needs, none of it bundled: `ilspycmd` (.NET, Unity); a Python decompiler,
+pycdc (any version; build it from https://github.com/zrax/pycdc and put `pycdc.exe` next to
+`rekit.exe`, or pass `--pycdc PATH`) or `pip install uncompyle6 decompyle3` (Python 2.7 to
+3.8, cleaner); Java plus the Vineflower or CFR jar (put it next to `rekit.exe`, in its
+`tools` folder, or pass `--java-decompiler PATH`); UPX for UPX-packed programs.
+`--detect` lists what's found. Without the tool, rekit still extracts everything it can
+(the .pyc files, the jar) and `RECOVERY.md` says what to install.
+
+Decompilers for Python 3.9 and newer are still catching up, so expect some **partial**
+modules there; the .pyc files stay in `pyc/` for a later try.
+
 ## Getting source you can build
 
 ```
@@ -257,6 +299,14 @@ src/
   decompile/builtin.rs  the built-in decompiler backend: request file in, C out
   mcp.rs           `rekit mcp`: MCP server (JSON-RPC over stdio) exposing rekit's commands as AI tools
   export.rs        `rekit export`: compilable C projects from Ghidra output, compile check, report
+  recover/         `rekit recover`: detect what a file is, then the right path to its source
+    mod.rs           detection, RECOVERY.md, safe output paths, helper-tool discovery
+    python.rs        PyInstaller CArchive/PYZ, py2exe zips, .pyc headers, decompilers, recompile check
+    java.rs          jars and classes through Vineflower or CFR
+    stdlib.rs        Python standard-library module names (yours vs. Python's)
+  zip.rs           zip reader (also finds a zip glued onto an .exe)
+  inflate.rs       DEFLATE / zlib decompression with an output cap
+  marshal.rs       just enough Python marshal to read a PYZ table of contents
   decompile/       Ghidra headless + ILSpy runners, tool discovery, cache, timeouts
     RekitDecompile.java  the Ghidra script rekit drives
   disasm.rs        listing with names and string comments
@@ -273,6 +323,8 @@ tests/export.rs    export end to end: realistic Ghidra C, then make run / make t
 tests/builtin.rs   real x86-64 code decompiled by the built-in engine (when built)
 tests/mcp.rs       the MCP server spoken to like an AI client: handshake, tools,
                    folder limits (../, absolute paths, links), bad requests
+tests/recover.rs   recover end to end: a PyInstaller bundle built byte for byte, LÖVE and
+                   Launch4j-style exes, Unity, fake decompilers, damaged-bundle fuzzing
 tests/batch.rs     batch runs end to end: plan, skip-finished, --force, foreach
                    injection rejection, refused rules, lock, timeouts
 engine/             rekit-decomp: Ghidra's C++ decompiler (vendored, Apache 2.0) + rekit_decomp.cc driver

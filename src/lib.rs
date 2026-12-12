@@ -12,6 +12,8 @@
 //! - [`disasm`]: x86 disassembly (feature `disasm`)
 //! - [`json`]: dependency-free JSON writer and parser
 //! - [`project`]: your renames and comments, saved beside the binary
+//! - [`recover`]: drop in a program, get its source back (picks the right path per file type)
+//! - [`zip`], [`inflate`], [`marshal`]: readers for zips, zlib and Python marshal data
 
 pub mod analysis;
 pub mod batch;
@@ -21,12 +23,16 @@ pub mod decompile;
 pub mod disasm;
 pub mod export;
 pub mod hash;
+pub mod inflate;
 pub mod json;
+pub mod marshal;
 pub mod mcp;
 pub mod project;
 pub mod reader;
+pub mod recover;
 pub mod serve;
 pub mod strings;
+pub mod zip;
 
 /// Classic hexdump lines: offset, 16 hex bytes, ASCII column.
 pub fn hexdump(data: &[u8], base: u64) -> Vec<String> {
