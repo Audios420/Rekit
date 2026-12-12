@@ -57,7 +57,9 @@
 - [x] Start-up/CRT code and import thunks left out; `main` becomes `original_main`, called from `app/main.c`
 - [x] Per-function compile check (gcc or clang, flags probed for gcc 14 / clang 16+ strictness) and BUILD_REPORT.md
 - [x] Makefile (`make run`, `make test`) and CMakeLists.txt that build only what compiles, plus a test harness
-- [ ] Next: copy initial values of DAT_ globals from the file's data sections; recover struct fields from Ghidra's data types
+- [x] Initial values of DAT_ globals (numbers, tables, strings, pointers) copied from the file's data sections (built-in engine)
+- [x] Recovered structures defined in types.h, fields at their offsets (built-in engine)
+- [ ] Next: the same for full Ghidra (export its data types and globals from RekitDecompile.java)
 
 ## v0.7: AI assistants (done)
 - [x] `rekit mcp`: MCP server over stdio for Claude Code, Claude Desktop, Cursor, Codex, Gemini CLI...
@@ -79,7 +81,10 @@
 - [x] rekit hands it sections, functions, renames, imports, globals and strings; Ghidra type names in the output
 - [x] Default for native x86/x64 when Ghidra isn't installed; `--with builtin|ghidra`; used by decompile, export, the window, MCP
 - [x] x86/x64 SLEIGH specs compiled with Ghidra's SLEIGH compiler; Apache 2.0 notices shipped
-- [ ] Next: prototypes for common Windows/libc imports; ARM specs; jump-table hints from rekit's own analysis
+- [x] Prototypes for ~430 common Windows API and C library functions; no-return imports
+- [x] Structure recovery: pointer-parameter accesses joined across calls, second pass with typed parameters
+- [x] Globals named DAT_/PTR_ and typed; read-only data folded into constants; tables the code points at named
+- [ ] Next: ARM specs; jump-table hints from rekit's own analysis; float globals passed only to varargs calls
 
 ## v0.10: get the source back (in progress)
 - [x] `rekit recover FILE`: detect the file type and take the right path to its source; `--detect` to only look

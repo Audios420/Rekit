@@ -184,8 +184,8 @@ fn export_native(cc: &str) {
         "{fh}"
     );
     assert!(
-        fh.contains("void ExitProcess(UINT uExitCode);"),
-        "imports are declared: {fh}"
+        fh.contains("void __stdcall ExitProcess(UINT uExitCode);"),
+        "imports are declared, from rekit's prototype list: {fh}"
     );
     assert!(
         !fh.contains("__security_init_cookie"),

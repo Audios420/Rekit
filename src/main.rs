@@ -53,7 +53,7 @@ COMMANDS:
                Default folder: FILE-source next to FILE. --detect only says what FILE is.
 
     export     Source code you can build and test, written to a folder:
-               rekit export FILE --out DIR [--no-build]
+               rekit export FILE --out DIR [--no-build] [--no-structs]
                .NET: a C# project (.csproj) from ILSpy; `dotnet build` compiles it.
                Native: Ghidra's C as a project (headers, Makefile, CMake), with
                every function compile-checked and the results in BUILD_REPORT.md.
@@ -155,6 +155,7 @@ const BOOL_FLAGS: &[&str] = &[
     "--no-analysis",
     "--no-project",
     "--no-build",
+    "--no-structs",
     "--all",
     "--fresh",
     "--force",
@@ -1269,15 +1270,92 @@ fn native_decompile(
             "decompiling {} function(s) with rekit's built-in engine (Ghidra's decompiler)...",
             todo.len()
         );
+        let no_protos = std::collections::BTreeMap::new();
+        // Data addresses the code takes (lea, immediates): tables and strings.
+        // (address, taken with lea / as an immediate rather than read or written)
+        let mut data_refs: Vec<(u64, bool)> = an
+            .as_ref()
+            .map(|a| {
+                a.xrefs
+                    .iter()
+                    .filter(|x| {
+                        matches!(
+                            x.kind,
+                            rekit::analysis::RefKind::Address | rekit::analysis::RefKind::Data
+                        ) && !bin.is_code(x.to)
+                    })
+                    .map(|x| (x.to, x.kind == rekit::analysis::RefKind::Address))
+                    .collect()
+            })
+            .unwrap_or_default();
+        data_refs.sort_unstable();
+        // One entry per address; "taken" if any reference takes it.
+        data_refs.dedup_by(|b, a| {
+            if a.0 == b.0 {
+                a.1 |= b.1;
+                true
+            } else {
+                false
+            }
+        });
         let input = decompile::builtin::Input {
+            data_refs: &data_refs,
             bin,
             data,
             file: &file,
             functions: &known,
             thunks: &thunks,
             todo: &todo,
+            structs: &[],
+            protos: &no_protos,
         };
-        return decompile::builtin::decompile(&engine, &input, timeout);
+        let started = std::time::Instant::now();
+        let mut resp = decompile::builtin::decompile(&engine, &input, timeout)?;
+        // Whole program: recover structures from how the code uses its
+        // pointer parameters, then decompile the functions that take them again.
+        if all && !args.has("--no-structs") {
+            let ptr = if bin.bits == 64 { 8 } else { 4 };
+            let rec = decompile::structs::recover(&resp.functions, ptr);
+            if !rec.structs.is_empty() {
+                let again: Vec<u64> = rec.protos.keys().copied().collect();
+                eprintln!(
+                    "recovered {} structure(s); decompiling the {} function(s) that use them again...",
+                    rec.structs.len(),
+                    again.len()
+                );
+                let input = decompile::builtin::Input {
+                    todo: &again,
+                    structs: &rec.structs,
+                    protos: &rec.protos,
+                    ..input
+                };
+                let left = timeout
+                    .saturating_sub(started.elapsed())
+                    .max(std::time::Duration::from_secs(30));
+                if let Ok(second) = decompile::builtin::decompile(&engine, &input, left) {
+                    let better: std::collections::HashMap<u64, decompile::Decompiled> = second
+                        .functions
+                        .into_iter()
+                        .filter(|f| f.code.is_some())
+                        .map(|f| (f.addr, f))
+                        .collect();
+                    for f in resp.functions.iter_mut() {
+                        if let Some(b) = better.get(&f.addr) {
+                            *f = b.clone();
+                        }
+                    }
+                    // Globals from both passes; the second pass's types win.
+                    let mut g: std::collections::BTreeMap<u64, decompile::Global> =
+                        resp.globals.drain(..).map(|g| (g.addr, g)).collect();
+                    for x in second.globals {
+                        g.insert(x.addr, x);
+                    }
+                    resp.globals = g.into_values().collect();
+                    resp.structs = second.structs;
+                }
+            }
+        }
+        return Ok(resp);
     }
 
     let g = Ghidra {
@@ -1459,7 +1537,23 @@ fn export_into(
             import_names.insert(format!("{}::{}", i.library.to_uppercase(), i.name));
         }
     }
-    let layout = export::write_native_project(out_dir, &project, &resp.functions, &import_names)?;
+    let image = export::DataImage {
+        bin,
+        data,
+        functions: resp
+            .functions
+            .iter()
+            .filter(|f| f.code.is_some())
+            .filter_map(|f| Some((f.addr, export::c_ident(f.name.as_deref()?))))
+            .collect(),
+    };
+    let extras = export::Extras {
+        globals: &resp.globals,
+        structs: &resp.structs,
+        image: Some(&image),
+    };
+    let layout =
+        export::write_native_project(out_dir, &project, &resp.functions, &import_names, &extras)?;
     let cc = if args.has("--no-build") {
         None
     } else {

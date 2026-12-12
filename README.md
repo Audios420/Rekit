@@ -196,10 +196,25 @@ rekit decompile mygame.exe --at main
 ```
 
 It gets rekit's own knowledge of the file (sections, functions and your names, imports,
-globals, strings), so the C uses names and string literals. What full Ghidra adds is its
-whole-program Java analysis (Windows API types, library signatures), so with the
-built-in engine expect a few more `undefined4` / `param_1`. If Ghidra is installed, rekit
-uses it instead; `--with builtin` or `--with ghidra` choose explicitly.
+globals, strings, the tables the code points at), so the C uses names and string literals.
+On top of that the built-in engine adds:
+
+- **Signatures for about 430 common Windows API and C library functions** (kernel32,
+  user32, gdi32, advapi32, winmm, msvcrt/ucrt, glibc), so calls read
+  `hFile = CreateFileA("save.dat",0x40000000,0,(LPSECURITY_ATTRIBUTES)0x0,2,0x80,(HANDLE)0x0);`
+  with typed variables, and functions like `exit` are known never to return. The list is
+  plain text in `src/decompile/prototypes.h`; add your own there.
+- **Structures** (`decompile --all` and `export`): rekit reads how each function uses its
+  pointer parameters (`*(int *)(param_1 + 0x1c)`), joins the ones passed from function
+  to function, and decompiles those functions again with a structure type, so the C
+  reads `param_1->field_0x1c`.
+- **Globals named and typed**: `DAT_00403010` / `PTR_00403020` like Ghidra, with the
+  type the code uses them as.
+
+Full Ghidra's whole-program Java analysis can still find more. If Ghidra is installed,
+rekit uses it instead; `--with builtin` or `--with ghidra` choose explicitly.
+`--no-structs` skips the structure pass; `REKIT_DECOMP_LOG=file` keeps the engine's
+request and warnings for debugging.
 
 Full Ghidra and ILSpy, when you want them:
 
@@ -265,16 +280,24 @@ rekit export mygame.exe --out mygame-src
   mygame-src/
     BUILD_REPORT.md     which functions compile, and the first error for each that doesn't
     include/ghidra.h    Ghidra's types (undefined4, CONCAT44...) as real C
-    include/globals.h   DAT_/PTR_/s_ data the code refers to (types are guesses)
-    include/types.h     classes and structs it names (fill in the fields)
+    include/globals.h   DAT_/PTR_/s_ data the code refers to (the decompiler's types)
+    include/types.h     structures rekit recovered (fields by offset), and others it names
+    src/globals.c       that data with its starting values from the program
     include/functions.h prototypes
-    src/*.c             one file per function; src/globals.c
+    src/*.c             one file per function
     app/main.c          calls original_main, so `make run` runs the program
     tests/test_main.c   check recovered functions against the original
     Makefile, CMakeLists.txt
   ```
 
   `make run` builds the functions that compile and runs them; `make test` runs your checks; `make` builds everything, so it shows what's left to fix. Fix a function, rename things with `rekit rename`, export again.
+
+  With the built-in engine, `globals.c` starts every global at the value the program has
+  in its data sections (numbers, tables, strings, pointers to functions and strings), and
+  calls to Windows and C library functions use their real declarations, so `make run`
+  behaves like the program more often. Two limits: a `float`/`double` global the code
+  only passes to `printf` keeps an integer type (give it its real type in globals.h), and
+  pointers into the middle of other data are left at zero with a comment.
 
   This is a reconstruction, not your original source: comments, names and struct layouts are gone. Compiling shows a function is valid C; testing it against the real game shows it behaves the same.
 
@@ -324,6 +347,8 @@ src/
   batch.rs         batch mode: rules, pipelines, foreach checks, runner, audit, summaries
   hash.rs          SHA-256 (dependency-free)
   decompile/builtin.rs  the built-in decompiler backend: request file in, C out
+  decompile/prototypes.h/.rs  Windows API and C library signatures for the built-in engine
+  decompile/structs.rs  structure recovery from first-pass C
   mcp.rs           `rekit mcp`: MCP server (JSON-RPC over stdio) exposing rekit's commands as AI tools
   export.rs        `rekit export`: compilable C projects from Ghidra output, compile check, report
   recover/         `rekit recover`: detect what a file is, then the right path to its source
@@ -346,6 +371,7 @@ tests/analysis.rs  hand-assembled programs run through a mini decoder: every
 tests/decompile.rs the real rekit binary against fake analyzeHeadless/ilspycmd
                    scripts that follow the tools' command-line contracts
 tests/export.rs    export end to end: realistic Ghidra C, then make run / make test
+tests/data/game.c  a small game the built-in engine tests compile (gcc, mingw) and export
                    / CMake with the real gcc and clang
 tests/builtin.rs   real x86-64 code decompiled by the built-in engine (when built)
 tests/mcp.rs       the MCP server spoken to like an AI client: handshake, tools,

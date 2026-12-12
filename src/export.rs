@@ -19,8 +19,11 @@
 //!   what the first error is for the rest. That turns "decompiled pseudo-C"
 //!   into a project you fix one function at a time.
 
-use crate::decompile::Decompiled;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use crate::binary::Binary;
+use crate::decompile::prototypes;
+use crate::decompile::structs::Struct;
+use crate::decompile::{Decompiled, Global};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -228,49 +231,33 @@ typedef void code();
     }
     h.push_str(
         r#"
-/* ---- common Windows types, for decompiled Windows programs built elsewhere ---- */
+/* ---- C library types the decompiled code names (FILE *, tm *) ---- */
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+typedef struct tm tm;
+typedef code *qsort_compar;
+typedef code *signal_handler;
+
+/* ---- Windows types, for decompiled Windows programs built elsewhere ----
+ * From rekit's prototype list (src/decompile/prototypes.h). */
 #if !defined(_WINDOWS_) && !defined(_WINDEF_) && !defined(_INC_WINDOWS)
-typedef int BOOL;
-typedef uint8_t BYTE;
-typedef uint16_t WORD;
-typedef uint32_t DWORD;
-typedef uint32_t UINT;
-typedef int32_t LONG;
-typedef uint32_t ULONG;
-typedef char CHAR;
-typedef wchar16 WCHAR;
-typedef void *HANDLE;
-typedef void *HWND;
-typedef void *HINSTANCE;
-typedef void *HMODULE;
-typedef void *HDC;
-typedef void *HICON;
-typedef void *HCURSOR;
-typedef void *HBRUSH;
-typedef void *HMENU;
-typedef void *HKEY;
-typedef void *HGLOBAL;
-typedef void *LPVOID;
-typedef void *PVOID;
-typedef const void *LPCVOID;
-typedef char *LPSTR;
-typedef const char *LPCSTR;
-typedef wchar16 *LPWSTR;
-typedef const wchar16 *LPCWSTR;
-typedef DWORD *LPDWORD;
+typedef uintptr_t ULONG_PTR;
+typedef uintptr_t DWORD_PTR;
+typedef uintptr_t UINT_PTR;
+typedef uintptr_t SIZE_T;
 typedef uintptr_t WPARAM;
+typedef intptr_t LONG_PTR;
+typedef intptr_t INT_PTR;
 typedef intptr_t LPARAM;
 typedef intptr_t LRESULT;
-typedef int32_t HRESULT;
-typedef uint16_t ATOM;
-typedef uint32_t COLORREF;
-typedef code *FARPROC;
-typedef size_t SIZE_T;
-#endif
-
-#endif /* REKIT_GHIDRA_H */
 "#,
     );
+    for t in crate::decompile::prototypes::windows_typedefs() {
+        h.push_str(t);
+        h.push('\n');
+    }
+    h.push_str("#endif\n\n#endif /* REKIT_GHIDRA_H */\n");
     h
 }
 
@@ -357,7 +344,9 @@ pub fn prototype(code: &str) -> Option<String> {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    (sig.contains('(') && sig.ends_with(')')).then(|| format!("{sig};"))
+    // `undefined (*f(int x))[16]` (see fix_array_return) ends in `]`.
+    (sig.contains('(') && (sig.ends_with(')') || (sig.ends_with(']') && sig.contains("(*"))))
+        .then(|| format!("{sig};"))
 }
 
 /// A valid C identifier for any Ghidra name (`Player::Update` -> `Player__Update`).
@@ -419,6 +408,452 @@ fn is_ram_placeholder(name: &str) -> bool {
         && name[..pos].chars().all(|c| c.is_ascii_lowercase())
         && name.len() > pos + 3
         && name[pos + 3..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+// ------------------------------------------------------------------ data the code uses
+
+/// What `rekit export` knows beyond the C itself.
+#[derive(Default)]
+pub struct Extras<'a> {
+    /// Globals with the decompiler's types (built-in engine).
+    pub globals: &'a [Global],
+    /// Recovered structures, defined in types.h.
+    pub structs: &'a [Struct],
+    /// The program's bytes, for starting values.
+    pub image: Option<&'a DataImage<'a>>,
+}
+
+/// The program's data, read by virtual address.
+pub struct DataImage<'a> {
+    pub bin: &'a Binary,
+    pub data: &'a [u8],
+    /// Function addresses -> exported C names, for function pointers.
+    pub functions: BTreeMap<u64, String>,
+}
+
+impl DataImage<'_> {
+    /// `len` bytes at `addr`: Some(bytes) where the file holds them, zeros for
+    /// memory the loader zeroes (.bss), None outside the program.
+    pub fn read(&self, addr: u64, len: u64) -> Option<Vec<u8>> {
+        let s = self.bin.sections.iter().find(|s| s.contains_addr(addr))?;
+        let span = s.vsize.max(s.size);
+        if addr + len > s.addr + span {
+            return None;
+        }
+        let mut v = vec![0u8; len as usize];
+        for (i, b) in v.iter_mut().enumerate() {
+            let rel = addr + i as u64 - s.addr;
+            if rel < s.size {
+                *b = *self.data.get((s.offset + rel) as usize)?;
+            }
+        }
+        Some(v)
+    }
+
+    fn read_only(&self, addr: u64) -> bool {
+        self.bin
+            .sections
+            .iter()
+            .any(|s| s.contains_addr(addr) && !s.writable)
+    }
+
+    /// A NUL-terminated printable string at `addr` (up to 4 KB).
+    pub fn string_at(&self, addr: u64) -> Option<String> {
+        let s = self
+            .bin
+            .sections
+            .iter()
+            .find(|s| s.contains_addr(addr) && s.size > 0)?;
+        let off = (s.offset + (addr - s.addr)) as usize;
+        let end = (s.offset + s.size) as usize;
+        let bytes = self.data.get(off..end.min(self.data.len()))?;
+        let n = bytes.iter().take(4096).position(|&b| b == 0)?;
+        let text = &bytes[..n];
+        let printable = text
+            .iter()
+            .all(|&b| (0x20..0x7f).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'));
+        (printable && !text.is_empty()).then(|| String::from_utf8_lossy(text).into_owned())
+    }
+
+    fn ptr_size(&self) -> u64 {
+        if self.bin.bits == 64 {
+            8
+        } else {
+            4
+        }
+    }
+}
+
+/// The address in a Ghidra-style name: DAT_00403010, PTR_140008010, s_text_00402004.
+pub fn addr_in_name(name: &str) -> Option<u64> {
+    let hex = name.rsplit('_').next()?;
+    if hex.len() < 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let ok = [
+        "DAT_", "_DAT_", "PTR_", "_PTR_", "s_", "u_", "BYTE_", "WORD_", "DWORD_", "QWORD_",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p));
+    ok.then(|| u64::from_str_radix(hex, 16).ok()).flatten()
+}
+
+/// A C string literal.
+fn c_string(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            '?' => o.push_str("\\?"), // no trigraphs
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn le(bytes: &[u8]) -> u64 {
+    bytes.iter().rev().fold(0u64, |a, &b| (a << 8) | b as u64)
+}
+
+/// Integer-like C types the decompiler gives globals, with their size.
+fn scalar_size(ty: &str) -> Option<u64> {
+    Some(match ty {
+        "char" | "byte" | "sbyte" | "uchar" | "bool" | "undefined" | "undefined1" => 1,
+        "short" | "ushort" | "undefined2" | "wchar16" | "word" | "WORD" | "SHORT" | "USHORT" => 2,
+        "int" | "uint" | "undefined3" | "undefined4" | "dword" | "wchar32" | "DWORD" | "UINT"
+        | "BOOL" | "LONG" | "ULONG" | "INT" => 4,
+        "longlong" | "ulonglong" | "undefined5" | "undefined6" | "undefined7" | "undefined8"
+        | "qword" => 8,
+        _ => return None,
+    })
+}
+
+/// A number as a C literal of the type's width (sign shown for signed types).
+fn int_literal(ty: &str, v: u64, size: u64) -> String {
+    let signed = matches!(
+        ty,
+        "char" | "sbyte" | "short" | "int" | "longlong" | "LONG" | "INT" | "SHORT" | "BOOL"
+    );
+    if signed && size < 8 && v >> (size * 8 - 1) & 1 == 1 {
+        let x = (v as i64) - (1i64 << (size * 8));
+        return format!("{x}");
+    }
+    if signed && size == 8 && (v as i64) < 0 {
+        return format!("{}LL", v as i64);
+    }
+    if v < 10 {
+        format!("{v}")
+    } else if size == 8 {
+        format!("{v:#x}ULL")
+    } else {
+        format!("{v:#x}")
+    }
+}
+
+/// The initializer for a pointer value: NULL, a string literal, a function or
+/// another global; None if the target can't be named.
+fn pointer_init(
+    ty: &str,
+    v: u64,
+    img: &DataImage,
+    by_addr: &BTreeMap<u64, &str>,
+    self_name: &str,
+) -> Option<String> {
+    if v == 0 {
+        return Some("0".into());
+    }
+    if let Some(f) = img.functions.get(&v) {
+        return Some(format!("({ty})&{f}"));
+    }
+    if let Some(&g) = by_addr.get(&v) {
+        if g != self_name {
+            return Some(format!("({ty})&{g}"));
+        }
+    }
+    if img.read_only(v) {
+        if let Some(text) = img.string_at(v) {
+            return Some(format!("({ty}){}", c_string(&text)));
+        }
+    }
+    None
+}
+
+/// True if `v` is the address of a function or of a string in read-only data.
+fn is_named_pointer(v: u64, img: &DataImage) -> bool {
+    img.functions.contains_key(&v)
+        || (img.read_only(v) && img.string_at(v).is_some_and(|t| t.len() >= 2))
+}
+
+/// `x = (undefined [16])0x0;` (an SSE store of zeros) as C: `memset(&(x),0,16);`
+pub fn fix_array_zero(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    for line in code.split_inclusive('\n') {
+        let t = line.trim_end();
+        let indent = &t[..t.len() - t.trim_start().len()];
+        let body = t.trim_start();
+        if let Some((lhs, rhs)) = body.split_once(" = (undefined") {
+            if let Some(n) = rhs
+                .trim_start()
+                .strip_prefix('[')
+                .and_then(|r| r.split_once("])0x0;"))
+                .filter(|(n, rest)| rest.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+                .map(|(n, _)| n)
+            {
+                out.push_str(&format!("{indent}memset(&({lhs}),0,{n});\n"));
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// `extern` declaration and definition (with its starting value) for one
+/// placeholder the code names.
+fn global_definition(
+    name: &str,
+    g: Option<&Global>,
+    img: Option<&DataImage>,
+    by_addr: &BTreeMap<u64, &str>,
+    layout: &mut NativeLayout,
+) -> (String, String) {
+    let (gty, garray) = global_decl(name);
+    let addr = g.map(|g| g.addr).or_else(|| addr_in_name(name));
+    let plain = || {
+        if garray {
+            (
+                format!("extern {gty} {name}[];"),
+                format!("{gty} {name}[256];"),
+            )
+        } else {
+            (format!("extern {gty} {name};"), format!("{gty} {name};"))
+        }
+    };
+    let (Some(img), Some(addr)) = (img, addr) else {
+        return plain();
+    };
+    // Strings: the text itself.
+    if garray && gty == "char" {
+        if let Some(text) = img.string_at(addr) {
+            layout.initialized += 1;
+            return (
+                format!("extern char {name}[];"),
+                format!("char {name}[] = {};", c_string(&text)),
+            );
+        }
+        return plain();
+    }
+    let (ty, suffix, size) = match g {
+        Some(g) if !g.ty.is_empty() => (g.ty.clone(), g.suffix.clone(), g.size),
+        _ if garray => return plain(),
+        _ => ("undefined8".to_string(), String::new(), 8),
+    };
+    let decl = format!("extern {ty} {name}{suffix};");
+    let bare = format!("{ty} {name}{suffix};");
+    let Some(bytes) = img.read(addr, size) else {
+        return (decl, bare);
+    };
+    if bytes.iter().all(|&b| b == 0) {
+        return (decl, bare);
+    }
+    let init = if ty.ends_with('*') && suffix.is_empty() {
+        let v = le(&bytes[..(img.ptr_size().min(size)) as usize]);
+        match pointer_init(&ty, v, img, by_addr, name) {
+            Some(i) => i,
+            None => {
+                return (
+                    decl,
+                    format!("{bare} /* points to {v:#x} in the program */"),
+                )
+            }
+        }
+    } else if suffix.is_empty() {
+        match (ty.as_str(), size) {
+            ("float", 4) => {
+                let f = f32::from_bits(le(&bytes) as u32);
+                if !f.is_finite() {
+                    return (decl, format!("{bare} /* bytes: {:02x?} */", bytes));
+                }
+                format!("{f:?}f")
+            }
+            ("double", 8) => {
+                let f = f64::from_bits(le(&bytes));
+                if !f.is_finite() {
+                    return (decl, format!("{bare} /* bytes: {:02x?} */", bytes));
+                }
+                format!("{f:?}")
+            }
+            // undefined8 holding the address of a string or function (a char *
+            // the decompiler didn't type): the address, so it stays valid.
+            (t, n)
+                if n == img.ptr_size()
+                    && t.starts_with("undefined")
+                    && is_named_pointer(le(&bytes), img) =>
+            {
+                let v = le(&bytes);
+                let target = pointer_init("uintptr_t", v, img, &BTreeMap::new(), name)
+                    .unwrap_or_else(|| "0".into());
+                format!("({t}){target}")
+            }
+            (t, n) if scalar_size(t) == Some(n) || (n <= 8 && t.starts_with("undefined")) => {
+                int_literal(t, le(&bytes), n)
+            }
+            _ if size <= 8 && !ty.contains("struct") && scalar_size(&ty).is_none() => {
+                // A typedef the C side knows by name (HANDLE, DWORD...): write the bytes.
+                return (decl, format!("{bare} /* starting bytes: {:02x?} */", bytes));
+            }
+            _ => {
+                return (
+                    decl,
+                    format!(
+                        "{bare} /* starting bytes: {:02x?} */",
+                        &bytes[..bytes.len().min(16)]
+                    ),
+                )
+            }
+        }
+    } else {
+        // Arrays of scalars: element by element.
+        let elem = scalar_size(&ty).or_else(|| ty.ends_with('*').then(|| img.ptr_size()));
+        let Some(elem) = elem.filter(|e| *e > 0 && size % e == 0) else {
+            return (decl, bare);
+        };
+        if suffix.matches('[').count() != 1 {
+            return (decl, bare);
+        }
+        let items: Vec<String> = bytes
+            .chunks(elem as usize)
+            .map(|c| {
+                let v = le(c);
+                if ty.ends_with('*') {
+                    pointer_init(&ty, v, img, by_addr, name).unwrap_or_else(|| "0".into())
+                } else {
+                    int_literal(&ty, v, elem)
+                }
+            })
+            .collect();
+        format!("{{{}}}", items.join(", "))
+    };
+    layout.initialized += 1;
+    (decl, format!("{ty} {name}{suffix} = {init};"))
+}
+
+/// Ghidra writes a piece of a variable as `x._1_2_` (2 bytes at offset 1),
+/// which isn't C. Rewrite each to `(*(undefined2 *)((byte *)&(x) + 1))`.
+pub fn fix_partial_access(code: &str) -> String {
+    let b = code.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut last = 0;
+    let mut i = 0;
+    while let Some(pos) = code[i..].find("._") {
+        let dot = i + pos;
+        i = dot + 2;
+        // ._A_B_
+        let rest = &code[dot + 2..];
+        let mut parts = rest.splitn(3, '_');
+        let (Some(a), Some(bsz)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if a.is_empty()
+            || bsz.is_empty()
+            || !a.bytes().all(|c| c.is_ascii_digit())
+            || !bsz.bytes().all(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        let end = dot + 2 + a.len() + 1 + bsz.len() + 1;
+        if end > b.len()
+            || b[end - 1] != b'_'
+            || b.get(end)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        {
+            continue;
+        }
+        // The expression before the dot: names, ->, ., [..].
+        let mut s = dot;
+        loop {
+            if s >= 2 && &code[s - 2..s] == "->" {
+                s -= 2;
+            } else if s >= 1 && b[s - 1] == b'.' {
+                s -= 1;
+            } else if s >= 1 && b[s - 1] == b']' {
+                let mut depth = 0;
+                let mut k = s;
+                while k > 0 {
+                    k -= 1;
+                    match b[k] {
+                        b']' => depth += 1,
+                        b'[' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                s = k;
+            } else if s >= 1 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') {
+                while s >= 1 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') {
+                    s -= 1;
+                }
+            } else {
+                break;
+            }
+        }
+        if s == dot || s < last {
+            continue;
+        }
+        let expr = &code[s..dot];
+        out.push_str(&code[last..s]);
+        out.push_str(&format!("(*(undefined{bsz} *)((byte *)&({expr}) + {a}))"));
+        last = end;
+        i = end;
+    }
+    out.push_str(&code[last..]);
+    out
+}
+
+/// Ghidra prints a function returning a pointer to an array as
+/// `undefined (*) [16] name(args)`, which isn't C. Rewrite its header to
+/// `undefined (*name(args))[16]`.
+pub fn fix_array_return(code: &str) -> String {
+    let Some(brace) = code.find('{') else {
+        return code.to_string();
+    };
+    let head = &code[..brace];
+    let Some(star) = head.find("(*) [") else {
+        return code.to_string();
+    };
+    let Some(close) = head[star..].find(']').map(|i| star + i) else {
+        return code.to_string();
+    };
+    let dims = &head[star + 4..=close]; // "[16]"
+    let rest = &head[close + 1..];
+    let Some(open) = rest.find('(') else {
+        return code.to_string();
+    };
+    let Some(end) = rest.rfind(')') else {
+        return code.to_string();
+    };
+    let name = rest[..open].trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return code.to_string();
+    }
+    format!(
+        "{}(*{}{}){}{}{}",
+        &head[..star],
+        name,
+        &rest[open..=end],
+        dims,
+        &rest[end + 1..],
+        &code[brace..]
+    )
 }
 
 // ------------------------------------------------------------------ project writer
@@ -498,6 +933,10 @@ pub struct NativeLayout {
     /// Import thunks (printf, MessageBoxA...): declared, not exported as source.
     pub imports: Vec<String>,
     pub globals: usize,
+    /// Globals given their starting value from the program's data.
+    pub initialized: usize,
+    /// Structures recovered and defined in types.h.
+    pub structs: usize,
     /// Start-up / runtime functions left out.
     pub runtime: Vec<String>,
     /// The recovered entry point (`original_main`) and its prototype, if found.
@@ -517,6 +956,7 @@ pub fn write_native_project(
     project: &str,
     funcs: &[Decompiled],
     import_names: &HashSet<String>,
+    extra: &Extras,
 ) -> Result<NativeLayout, String> {
     let mut layout = NativeLayout {
         dir: dir.to_path_buf(),
@@ -546,6 +986,7 @@ pub fn write_native_project(
             layout.runtime.push(name);
             continue;
         }
+        let code = &fix_array_zero(&fix_partial_access(&fix_array_return(code)));
         let mut ident = entry_rename(&name)
             .map(str::to_string)
             .unwrap_or_else(|| c_ident(&name));
@@ -557,8 +998,16 @@ pub fn write_native_project(
             renames.insert(name.clone(), ident.clone());
         }
         if import_names.contains(&name) {
-            if let Some(p) = prototype(code) {
-                import_protos.push(p);
+            // A known function: its real declaration (C library ones come from
+            // the system headers ghidra.h includes). Otherwise Ghidra's view.
+            match prototypes::lookup(&name) {
+                Some(d) if prototypes::is_c_library(d) => {}
+                Some(d) => import_protos.push(prototypes::as_c(d)),
+                None => {
+                    if let Some(p) = prototype(code) {
+                        import_protos.push(p);
+                    }
+                }
             }
             layout.imports.push(name);
             continue;
@@ -591,7 +1040,11 @@ pub fn write_native_project(
             let placeholder = GLOBAL_PREFIXES
                 .iter()
                 .any(|p| id.starts_with(p) && id.len() > p.len());
-            if (placeholder || is_ram_placeholder(&id)) && !call && !defined.contains(&id) {
+            // Named globals too (`speed`, from the symbol table), when the
+            // decompiler reported them.
+            let named = extra.globals.iter().any(|g| g.name == id);
+            if (placeholder || named || is_ram_placeholder(&id)) && !call && !defined.contains(&id)
+            {
                 globals.insert(id);
             }
         }
@@ -619,21 +1072,63 @@ pub fn write_native_project(
         write(&dir.join("app/main.c"), &entry_wrapper(name, proto))?;
     }
 
+    // Imports the code calls through their slot (no thunk in the program),
+    // and that the list knows: declared from the list.
+    for (id, call) in bodies.iter().flat_map(|b| identifiers(&b.2)) {
+        if !call || defined.contains(&id) || layout.imports.contains(&id) {
+            continue;
+        }
+        if let Some(d) = prototypes::lookup(&id) {
+            if !prototypes::is_c_library(d) && prototypes::function_name(d) == Some(id.as_str()) {
+                let c = prototypes::as_c(d);
+                if !import_protos.contains(&c) {
+                    import_protos.push(c);
+                    layout.imports.push(id);
+                }
+            }
+        }
+    }
+
     let mut g_h = String::from(
-        "/* globals.h: data the decompiled code refers to by address (DAT_...), strings (s_...)\n * and registers Ghidra couldn't name (in_..., unaff_...). Types are guesses:\n * give them real types as you learn what they are. */\n#ifndef REKIT_GLOBALS_H\n#define REKIT_GLOBALS_H\n#include \"ghidra.h\"\n\n",
+        "/* globals.h: data the decompiled code refers to by address (DAT_...), strings (s_...)\n * and registers Ghidra couldn't name (in_..., unaff_...). Types are the decompiler's\n * best guess: give them real types as you learn what they are. */\n#ifndef REKIT_GLOBALS_H\n#define REKIT_GLOBALS_H\n#include \"ghidra.h\"\n#include \"types.h\"\n\n",
     );
     let mut g_c = String::from(
-        "/* globals.c: storage for every placeholder in globals.h, zeroed so the project links.\n * The real program's initial values are in its data sections; copy them over\n * as you identify each one. */\n#include \"ghidra.h\"\n\n",
+        "/* globals.c: storage for every placeholder in globals.h, with the starting values\n * copied from the program's data sections (zero where the program starts them at\n * zero, or where the value can't be written as C: see the comments). */\n#include \"ghidra.h\"\n#include \"types.h\"\n#include \"functions.h\"\n\n",
     );
+    let known: HashMap<&str, &Global> =
+        extra.globals.iter().map(|g| (g.name.as_str(), g)).collect();
+    let by_addr: BTreeMap<u64, &str> = globals
+        .iter()
+        .filter_map(|n| {
+            Some((
+                known
+                    .get(n.as_str())
+                    .map(|g| g.addr)
+                    .or_else(|| addr_in_name(n))?,
+                n.as_str(),
+            ))
+        })
+        .collect();
+    // Function pointers may only name functions this project defines.
+    let img = extra.image.map(|i| DataImage {
+        bin: i.bin,
+        data: i.data,
+        functions: i
+            .functions
+            .iter()
+            .filter_map(|(a, n)| {
+                let n = entry_rename(n)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| n.clone());
+                defined.contains(&n).then_some((*a, n))
+            })
+            .collect(),
+    });
     for gname in &globals {
-        let (ty, array) = global_decl(gname);
-        if array {
-            let _ = writeln!(g_h, "extern {ty} {gname}[];");
-            let _ = writeln!(g_c, "{ty} {gname}[256];");
-        } else {
-            let _ = writeln!(g_h, "extern {ty} {gname};");
-            let _ = writeln!(g_c, "{ty} {gname};");
-        }
+        let g = known.get(gname.as_str()).copied();
+        let (decl, def) = global_definition(gname, g, img.as_ref(), &by_addr, &mut layout);
+        let _ = writeln!(g_h, "{decl}");
+        let _ = writeln!(g_c, "{def}");
     }
     g_h.push_str("\n#endif\n");
     write(&dir.join("include/globals.h"), &g_h)?;
@@ -644,9 +1139,21 @@ pub fn write_native_project(
     let mut types_h = String::from(
         "/* types.h: types the code names but Ghidra didn't define (classes, structs).\n * Declared incomplete, so pointers to them compile. Fill in the fields as you\n * recover them: a function that reads `this->x` needs them. */\n#ifndef REKIT_TYPES_H\n#define REKIT_TYPES_H\n\n",
     );
-    for t in unknown_types(&all_protos, &known) {
+    let mut named: BTreeSet<String> = unknown_types(&all_protos, &known);
+    for st in extra.structs {
+        named.insert(st.name.clone());
+    }
+    for t in &named {
         let _ = writeln!(types_h, "typedef struct {t} {t};");
     }
+    if !extra.structs.is_empty() {
+        types_h.push_str("\n/* Structures rekit recovered from how the code uses pointers. The fields are\n * named by offset (field_0x1c): rename them in your copy as you learn them. */\n#include \"ghidra.h\"\n");
+        for st in extra.structs {
+            types_h.push('\n');
+            types_h.push_str(&st.c_definition());
+        }
+    }
+    layout.structs = extra.structs.len();
     types_h.push_str("\n#endif\n");
     write(&dir.join("include/types.h"), &types_h)?;
 
@@ -745,6 +1252,9 @@ fn known_types() -> HashSet<String> {
         "intptr_t",
         "uintptr_t",
         "wchar_t",
+        "FILE",
+        "time_t",
+        "ssize_t",
         "__int128_t",
         "__uint128_t",
     ]
@@ -787,8 +1297,18 @@ fn known_types() -> HashSet<String> {
 fn unknown_types(protos: &[String], known: &HashSet<String>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for p in protos {
-        let Some(open) = p.find('(') else { continue };
-        let close = p.rfind(')').unwrap_or(p.len());
+        let Some(mut open) = p.find('(') else {
+            continue;
+        };
+        let mut close = p.rfind(')').unwrap_or(p.len());
+        // `undefined (*name(args))[16]`: the parameters are in the inner list.
+        if p[open..].starts_with("(*") {
+            let Some(inner) = p[open + 2..].find('(') else {
+                continue;
+            };
+            open += 2 + inner;
+            close = p[..close].rfind(')').unwrap_or(close);
+        }
         let mut decls: Vec<&str> = p[open + 1..close].split(',').collect();
         // return type: everything before the function name
         let head = &p[..open];
@@ -954,11 +1474,15 @@ pub fn report(
     let mut r = format!(
         "# Recovered source: {binary}\n\nExported by `rekit export` from Ghidra's decompiler output.\n\n\
          - **{}** functions exported to `src/`\n- **{}** import stubs declared (not exported: they live in system libraries)\n\
-         - **{}** data placeholders declared in `include/globals.h`\n",
+         - **{}** data placeholders declared in `include/globals.h`, **{}** with their starting value from the program\n",
         layout.functions.len(),
         layout.imports.len(),
-        layout.globals
+        layout.globals,
+        layout.initialized
     );
+    if layout.structs > 0 {
+        let _ = writeln!(r, "- **{}** structures recovered from how the code uses pointers (`include/types.h`, fields named by offset)", layout.structs);
+    }
     if !layout.runtime.is_empty() {
         let _ = writeln!(r, "- **{}** compiler start-up functions left out (`_start`, `frame_dummy`…): the compiler adds them again", layout.runtime.len());
     }
@@ -1019,6 +1543,43 @@ pub fn report(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn ghidra_forms_become_c() {
+        let code = "undefined (*) [16] new_player(char *param_1)\n\n{\n  undefined (*pauVar1) [16];\n  pauVar1 = malloc(0x28);\n  *pauVar1 = (undefined  [16])0x0;\n  return pauVar1;\n}\n";
+        let fixed = fix_array_zero(&fix_array_return(code));
+        assert!(
+            fixed.starts_with("undefined (*new_player(char *param_1))[16]\n"),
+            "{fixed}"
+        );
+        assert!(fixed.contains("  memset(&(*pauVar1),0,16);\n"), "{fixed}");
+        assert_eq!(
+            prototype(&fixed).as_deref(),
+            Some("undefined (*new_player(char *param_1))[16];")
+        );
+        assert_eq!(
+            fix_partial_access("x = p->field_0x8._1_1_ + uVar2._0_4_;"),
+            "x = (*(undefined1 *)((byte *)&(p->field_0x8) + 1)) + (*(undefined4 *)((byte *)&(uVar2) + 0));"
+        );
+        // Not a partial access: left alone.
+        assert_eq!(
+            fix_partial_access("s._name_ = a._1_x;"),
+            "s._name_ = a._1_x;"
+        );
+    }
+
+    #[test]
+    fn names_carry_addresses() {
+        assert_eq!(addr_in_name("DAT_00403010"), Some(0x403010));
+        assert_eq!(addr_in_name("PTR_140008010"), Some(0x140008010));
+        assert_eq!(addr_in_name("s_HIGH_SCORE__d_00402004"), Some(0x402004));
+        assert_eq!(addr_in_name("player_count"), None);
+        assert_eq!(int_literal("int", 0xffff_fffe, 4), "-2");
+        assert_eq!(int_literal("undefined4", 0xffff_fffe, 4), "0xfffffffe");
+        assert_eq!(int_literal("short", 7, 2), "7");
+        assert_eq!(c_string("say \"hi\"\n"), "\"say \\\"hi\\\"\\n\"");
+    }
+
     use super::*;
 
     #[test]
