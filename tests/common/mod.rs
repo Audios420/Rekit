@@ -318,3 +318,29 @@ pub fn build_pe_with_version() -> Vec<u8> {
     f[r + 0x60..r + 0x60 + blob.len()].copy_from_slice(&blob);
     f
 }
+
+/// A folder under the temp directory that is removed when the test ends,
+/// so test runs don't leave rekit-* folders behind.
+pub struct TempDir(pub std::path::PathBuf);
+
+impl TempDir {
+    pub fn new(name: &str) -> TempDir {
+        let d = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        TempDir(d)
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

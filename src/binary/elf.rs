@@ -92,28 +92,28 @@ pub fn parse(data: &[u8]) -> Result<Binary, ParseError> {
     let mut shs = Vec::new();
     if shoff != 0 && shentsize >= if wide { 64 } else { 40 } {
         for i in 0..shnum.min(MAX_SECTIONS) {
-            let o = shoff + i * shentsize;
+            let o = shoff.wrapping_add(i.wrapping_mul(shentsize));
             let sh = if wide {
                 Sh {
                     name_off: r.u32(o)?,
-                    kind: r.u32(o + 4)?,
-                    flags: r.u64(o + 8)?,
-                    addr: r.u64(o + 16)?,
-                    offset: r.u64(o + 24)?,
-                    size: r.u64(o + 32)?,
-                    link: r.u32(o + 40)?,
-                    entsize: r.u64(o + 56)?,
+                    kind: r.u32(o.wrapping_add(4))?,
+                    flags: r.u64(o.wrapping_add(8))?,
+                    addr: r.u64(o.wrapping_add(16))?,
+                    offset: r.u64(o.wrapping_add(24))?,
+                    size: r.u64(o.wrapping_add(32))?,
+                    link: r.u32(o.wrapping_add(40))?,
+                    entsize: r.u64(o.wrapping_add(56))?,
                 }
             } else {
                 Sh {
                     name_off: r.u32(o)?,
-                    kind: r.u32(o + 4)?,
-                    flags: u64::from(r.u32(o + 8)?),
-                    addr: u64::from(r.u32(o + 12)?),
-                    offset: u64::from(r.u32(o + 16)?),
-                    size: u64::from(r.u32(o + 20)?),
-                    link: r.u32(o + 24)?,
-                    entsize: u64::from(r.u32(o + 36)?),
+                    kind: r.u32(o.wrapping_add(4))?,
+                    flags: u64::from(r.u32(o.wrapping_add(8))?),
+                    addr: u64::from(r.u32(o.wrapping_add(12))?),
+                    offset: u64::from(r.u32(o.wrapping_add(16))?),
+                    size: u64::from(r.u32(o.wrapping_add(20))?),
+                    link: r.u32(o.wrapping_add(24))?,
+                    entsize: u64::from(r.u32(o.wrapping_add(36))?),
                 }
             };
             shs.push(sh);
@@ -128,7 +128,10 @@ pub fn parse(data: &[u8]) -> Result<Binary, ParseError> {
     let file_size = b.file_size;
     for sh in &shs {
         let name = shstr
-            .and_then(|base| r.cstr(base + u64::from(sh.name_off), MAX_NAME).ok())
+            .and_then(|base| {
+                r.cstr(base.wrapping_add(u64::from(sh.name_off)), MAX_NAME)
+                    .ok()
+            })
             .unwrap_or_default();
         // SHT_NOBITS (.bss) occupies no file bytes.
         let in_file = if sh.kind == 8 {
@@ -177,31 +180,33 @@ pub fn parse(data: &[u8]) -> Result<Binary, ParseError> {
             let mut off = vn.offset;
             for _ in 0..1024 {
                 let (Ok(cnt), Ok(file), Ok(aux), Ok(next)) = (
-                    r.u16(off + 2),
-                    r.u32(off + 4),
-                    r.u32(off + 8),
-                    r.u32(off + 12),
+                    r.u16(off.wrapping_add(2)),
+                    r.u32(off.wrapping_add(4)),
+                    r.u32(off.wrapping_add(8)),
+                    r.u32(off.wrapping_add(12)),
                 ) else {
                     break;
                 };
                 let lib = r
-                    .cstr(strs.offset + u64::from(file), MAX_NAME)
+                    .cstr(strs.offset.wrapping_add(u64::from(file)), MAX_NAME)
                     .unwrap_or_default();
-                let mut a = off + u64::from(aux);
+                let mut a = off.wrapping_add(u64::from(aux));
                 for _ in 0..cnt.min(1024) {
-                    let (Ok(other), Ok(anext)) = (r.u16(a + 6), r.u32(a + 12)) else {
+                    let (Ok(other), Ok(anext)) =
+                        (r.u16(a.wrapping_add(6)), r.u32(a.wrapping_add(12)))
+                    else {
                         break;
                     };
                     ver_lib.insert(other, lib.clone());
                     if anext == 0 {
                         break;
                     }
-                    a += u64::from(anext);
+                    a = a.wrapping_add(u64::from(anext));
                 }
                 if next == 0 {
                     break;
                 }
-                off += u64::from(next);
+                off = off.wrapping_add(u64::from(next));
             }
         }
     }
@@ -247,28 +252,28 @@ pub fn parse(data: &[u8]) -> Result<Binary, ParseError> {
                 break 'tables;
             }
             scan_budget -= 1;
-            let o = sh.offset + i * ent;
+            let o = sh.offset.wrapping_add(i * ent);
             let (name_off, info, shndx, value, size) = if wide {
                 let Ok(n) = r.u32(o) else { break };
                 (
                     n,
-                    r.u8(o + 4)?,
-                    r.u16(o + 6)?,
-                    r.u64(o + 8)?,
-                    r.u64(o + 16)?,
+                    r.u8(o.wrapping_add(4))?,
+                    r.u16(o.wrapping_add(6))?,
+                    r.u64(o.wrapping_add(8))?,
+                    r.u64(o.wrapping_add(16))?,
                 )
             } else {
                 let Ok(n) = r.u32(o) else { break };
                 (
                     n,
-                    r.u8(o + 12)?,
-                    r.u16(o + 14)?,
-                    u64::from(r.u32(o + 4)?),
-                    u64::from(r.u32(o + 8)?),
+                    r.u8(o.wrapping_add(12))?,
+                    r.u16(o.wrapping_add(14))?,
+                    u64::from(r.u32(o.wrapping_add(4))?),
+                    u64::from(r.u32(o.wrapping_add(8))?),
                 )
             };
             let name = r
-                .cstr(strtab.offset + u64::from(name_off), MAX_NAME)
+                .cstr(strtab.offset.wrapping_add(u64::from(name_off)), MAX_NAME)
                 .unwrap_or_default();
             if name.is_empty() {
                 continue;
@@ -278,7 +283,7 @@ pub fn parse(data: &[u8]) -> Result<Binary, ParseError> {
                 if sh.kind == SHT_DYNSYM {
                     // Undefined dynamic symbol = something imported.
                     let lib = versym
-                        .and_then(|v| r.u16(v + i * 2).ok())
+                        .and_then(|v| r.u16(v.wrapping_add(i * 2)).ok())
                         .and_then(|idx| ver_lib.get(&(idx & 0x7fff)).cloned())
                         .unwrap_or_default();
                     let n = name.split('@').next().unwrap_or_default().to_string();
@@ -326,10 +331,11 @@ pub fn parse(data: &[u8]) -> Result<Binary, ParseError> {
                 (false, false) => 8,
             };
             for k in 0..(sh.size / ent).min(MAX_SYMBOLS as u64) {
-                let o = sh.offset + k * ent;
-                let (Ok(r_offset), Ok(info)) =
-                    (r.word(o, wide), r.word(o + if wide { 8 } else { 4 }, wide))
-                else {
+                let o = sh.offset.wrapping_add(k * ent);
+                let (Ok(r_offset), Ok(info)) = (
+                    r.word(o, wide),
+                    r.word(o.wrapping_add(if wide { 8 } else { 4 }), wide),
+                ) else {
                     break;
                 };
                 let sym = if wide { info >> 32 } else { info >> 8 };

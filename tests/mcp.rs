@@ -4,7 +4,6 @@
 mod common;
 use rekit::json::{self, Json};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 struct Client {
@@ -80,9 +79,8 @@ impl Drop for Client {
     }
 }
 
-fn setup(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rekit-mcp-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+fn setup(tag: &str) -> common::TempDir {
+    let dir = common::TempDir::new(&format!("rekit-mcp-{tag}"));
     std::fs::create_dir_all(dir.join("games")).unwrap();
     std::fs::write(dir.join("games/mygame.exe"), common::build_pe()).unwrap();
     std::fs::write(dir.join("secret.exe"), common::build_pe()).unwrap();

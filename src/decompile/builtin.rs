@@ -338,8 +338,7 @@ pub fn request(input: &Input) -> Result<String, String> {
 /// Run the engine on `input.todo`.
 pub fn decompile(engine: &Engine, input: &Input, timeout: Duration) -> Result<Response, String> {
     let req = request(input)?;
-    let work = std::env::temp_dir().join(format!("rekit-decomp-{}", std::process::id()));
-    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let work = crate::proc::private_temp_dir("rekit-decomp").map_err(|e| e.to_string())?;
     let req_path = work.join("request.txt");
     std::fs::write(&req_path, &req).map_err(|e| e.to_string())?;
 
