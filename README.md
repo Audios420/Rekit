@@ -254,6 +254,12 @@ Recover source…). rekit works out what the program was made with and takes the
 | Scripts packed into an .exe or zip (LÖVE `.love`, Lua, JS, Python source) | the files themselves | original |
 | Native C/C++, VB6 native, Delphi, Go… | C project via the built-in decompiler (as `export`) | reconstruction |
 | Unity IL2CPP | nothing to recover as C#; says what to use instead | — |
+| Android app: `.apk`, `.aab`, `.xapk`/`.apks`/`.apkm`, `.dex` | Android Studio project via jadx (Java source from Java or Kotlin, decoded manifest and resources), plus apktool's smali when installed | near-original |
+| Android + Unity (Mono) or Xamarin / .NET MAUI | the Java shell, plus a C# project per app assembly via ILSpy (compressed Xamarin assembly stores are unpacked) | near-original |
+| Android + React Native | the JavaScript bundle as is; a Hermes bytecode bundle via hermes-dec | original (JS) / reconstruction (Hermes) |
+| Android + Flutter, or Unity IL2CPP | the Java shell and assets, plus libapp.so / libil2cpp.so + global-metadata.dat pulled out for blutter / Il2CppDumper | reconstruction |
+| Android + Cordova / Capacitor / Ionic | the web app's HTML, CSS and JavaScript | original |
+| Android app's own native `.so` libraries | C project per library via the built-in decompiler (x86/x86_64 copies; ARM copies are pulled out for Ghidra) | reconstruction |
 
 Every run writes `RECOVERY.md`: what the file was, how close the result is to what was
 written, a line per module or class (verified / ok / partial / failed), and what to install
@@ -270,7 +276,10 @@ What each path needs, none of it bundled: `ilspycmd` (.NET, Unity); a Python dec
 pycdc (any version; build it from https://github.com/zrax/pycdc and put `pycdc.exe` next to
 `rekit.exe`, or pass `--pycdc PATH`) or `pip install uncompyle6 decompyle3` (Python 2.7 to
 3.8, cleaner); Java plus the Vineflower or CFR jar (put it next to `rekit.exe`, in its
-`tools` folder, or pass `--java-decompiler PATH`); UPX for UPX-packed programs.
+`tools` folder, or pass `--java-decompiler PATH`); UPX for UPX-packed programs; for
+Android apps, Java plus jadx (unzip its release into that `tools` folder, put `jadx` on
+PATH, or pass `--jadx PATH`), and optionally apktool (`apktool.jar` in the same places, or
+`--apktool PATH`) and hermes-dec (`pip install hermes-dec`, or `--hermes PATH`).
 `--detect` lists what's found. Without the tool, rekit still extracts everything it can
 (the .pyc files, the jar) and `RECOVERY.md` says what to install.
 
@@ -365,6 +374,9 @@ src/
     mod.rs           detection, RECOVERY.md, safe output paths, helper-tool discovery
     python.rs        PyInstaller CArchive/PYZ, py2exe zips, .pyc headers, decompilers, recompile check
     java.rs          jars and classes through Vineflower or CFR
+    android.rs       APK/AAB/XAPK/DEX: frameworks (Unity, Flutter, React Native, Xamarin...),
+                     jadx + apktool, Xamarin assembly stores (XALZ/LZ4), native libraries
+    axml.rs          Android binary XML (AndroidManifest.xml) decoder
     stdlib.rs        Python standard-library module names (yours vs. Python's)
   zip.rs           zip reader (also finds a zip glued onto an .exe)
   inflate.rs       DEFLATE / zlib decompression with an output cap

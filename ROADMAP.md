@@ -93,6 +93,8 @@
 - [x] Python: recompile check with the matching Python marks each module "verified" when the bytecode is identical
 - [x] Java: .jar, .class and jars wrapped in an .exe, through Vineflower or CFR
 - [x] Scripts packed into an .exe or zip (LÖVE, Lua, JS...): extracted as the original files
+- [x] Android: .apk, .aab, .xapk/.apks/.apkm and .dex through jadx (Android Studio project) and apktool; Unity Mono and Xamarin/MAUI assemblies (incl. compressed assembly stores) through ILSpy; React Native bundles (Hermes through hermes-dec); Flutter, IL2CPP and the app's own .so libraries routed to the right tool
+- [ ] Next for Android: Dart (Flutter) names via blutter; ARM native code once the built-in decompiler has ARM specs
 - [x] RECOVERY.md with how close the result is, per-module results and next steps
 - [x] The window: "Get the source back" drop zone, File › Recover source…, a Recover button in the workspace
 - [ ] Next: py2exe's main script (PYTHONSCRIPT resource); VB6 forms and P-code; Java compile check; ship pycdc and Vineflower with the installer
