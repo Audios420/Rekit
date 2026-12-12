@@ -24,7 +24,7 @@ use tauri::{Emitter, Manager};
 /// rekit commands the window may run. Nothing else is reachable from the UI.
 const ALLOWED: &[&str] = &[
     "version", "info", "sections", "imports", "symbols", "strings", "functions", "disasm", "xrefs",
-    "callgraph", "cfg", "hexdump", "decompile", "rename", "comment", "notes", "export", "recover",
+    "callgraph", "cfg", "hexdump", "decompile", "rename", "comment", "notes", "export", "recover", "unzip",
 ];
 
 /// Options the window may pass, and whether each takes a value. Anything

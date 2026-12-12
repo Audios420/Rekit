@@ -546,10 +546,65 @@ pub fn start_automatic(app: &Shared, req: AutoRequest) -> Result<Arc<Cell>, Stri
     Ok(cell)
 }
 
+fn is_zip(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".zip")
+}
+
+/// Unpack each .zip in the list (`rekit unzip`, into the run folder) and put
+/// the programs it holds in the list right after it. The zip's own row says
+/// what came out, or what was inside when there were no programs.
+async fn expand_zips(app: &Shared, cell: &Arc<Cell>, dir: &str) {
+    let mut i = 0;
+    while i < cell.snapshot().files.len() {
+        let path = cell.snapshot().files[i].path.clone();
+        if !is_zip(&path) || cell.cancelled() {
+            i += 1;
+            continue;
+        }
+        cell.update(|j| {
+            j.files[i].status = "running".into();
+            j.files[i].detail = "Unzipping…".into();
+        });
+        let stem = base(&path).rsplit_once('.').map(|(s, _)| s).filter(|s| !s.is_empty()).unwrap_or("zip");
+        let out = format!("{dir}/{stem}-unzipped");
+        let a: Vec<String> = vec!["unzip".into(), path.clone(), "--out".into(), out, "--json".into()];
+        let r = parse_json(&run_proc(app, cell, &a, |_| {}).await);
+        let (status, detail, programs) = match r {
+            Ok(v) => {
+                let summary = v["summary"].as_str().unwrap_or("").to_string();
+                let progs: Vec<String> = v["programs"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|p| p["path"].as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let status = if progs.is_empty() { "failed" } else { "done" };
+                (status, format!("zip: {summary}"), progs)
+            }
+            Err(e) => ("failed", format!("unzip: {e}"), vec![]),
+        };
+        cell.push_line(format!("{}: {detail}", base(&path)));
+        let n = programs.len();
+        cell.update(|j| {
+            let f = &mut j.files[i];
+            f.status = status.into();
+            f.detail = detail.clone();
+            f.lines = vec![format!("- **Unzipped:** {}", detail.trim_start_matches("zip: "))];
+            for (k, p) in programs.iter().enumerate() {
+                j.files.insert(i + 1 + k, FileStat { path: p.clone(), status: "queued".into(), detail: String::new(), lines: vec![] });
+            }
+        });
+        i += 1 + n;
+    }
+}
+
 async fn run_automatic(app: &Shared, cell: &Arc<Cell>, req: &AutoRequest, dir: &str) {
     let on = |s: &str| req.steps.iter().any(|x| x == s);
     let set = |i: usize, f: &dyn Fn(&mut FileStat)| cell.update(|j| f(&mut j.files[i]));
-    for (i, path) in req.files.iter().enumerate() {
+    expand_zips(app, cell, dir).await;
+    let files: Vec<FileStat> = cell.snapshot().files;
+    for (i, path) in files.iter().map(|f| &f.path).enumerate() {
+        if files[i].status != "queued" {
+            continue;
+        }
         if cell.cancelled() {
             set(i, &|f| f.status = "stopped".into());
             continue;

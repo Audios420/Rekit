@@ -251,6 +251,7 @@ case "$1" in
   strings) echo '[{"text":"hi"}]' ;;
   imports) echo '[{"name":"puts","library":"libc.so.6"}]' ;;
   export) mkdir -p "$4"; echo "decompiling 2 functions" >&2; echo '{"functions":2,"compile":2}' ;;
+  unzip) mkdir -p "$4"; cp "$2" "$4/inner.exe"; echo "{\"ok\":true,\"summary\":\"1 program (inner.exe)\",\"programs\":[{\"name\":\"inner.exe\",\"path\":\"$4/inner.exe\"}]}" ;;
   decompile) for i in 1 2 3 4 5 6 7 8; do echo "step $i" >&2; sleep 0.25; done; echo '{"ok":true}' ;;
   *) echo '{}' ;;
 esac
@@ -360,6 +361,33 @@ async fn automatic_runs_on_the_server() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let (s, _, _) = send(&a, req("POST", "/api/invoke/auto_start", Some(&tok), true, Body::from(json!({ "files": files, "steps": ["info"], "native_args": ["--ghidra", "/x"] }).to_string()))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[tokio::test]
+async fn automatic_unpacks_zips() {
+    let d = tmpdir("autozip");
+    let a = app_with(&d, fake_rekit(&d));
+    let tok = sign_in(&a).await;
+    let f = a.cfg.data.join("files/z/rekit.zip");
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    std::fs::write(&f, b"PK\x03\x04").unwrap();
+    let r = invoke_json(&a, &tok, "auto_start", json!({ "files": [f.display().to_string()], "steps": ["info", "report"] })).await;
+    let id = r["job"]["id"].as_u64().unwrap();
+    for _ in 0..50 {
+        if invoke_json(&a, &tok, "job_log", json!({ "id": id })).await["job"]["state"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let log = invoke_json(&a, &tok, "job_log", json!({ "id": id })).await;
+    assert_eq!(log["job"]["state"], "done", "{log}");
+    let files = log["job"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{log}");
+    assert_eq!(files[0]["detail"], "zip: 1 program (inner.exe)");
+    assert!(files[1]["path"].as_str().unwrap().ends_with("rekit-unzipped/inner.exe"));
+    assert_eq!(files[1]["status"], "done");
+    assert_eq!(files[1]["detail"], "ELF x86-64 native");
     let _ = std::fs::remove_dir_all(d);
 }
 

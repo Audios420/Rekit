@@ -21,6 +21,18 @@ impl Entry {
     pub fn is_dir(&self) -> bool {
         self.name.ends_with('/') || self.name.ends_with('\\')
     }
+
+    #[cfg(test)]
+    pub fn for_test(name: &str, method: u16, compressed_size: u64, size: u64) -> Entry {
+        Entry {
+            name: name.into(),
+            method,
+            encrypted: false,
+            compressed_size,
+            size,
+            local_offset: 0,
+        }
+    }
 }
 
 #[derive(Debug)]

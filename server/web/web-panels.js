@@ -121,11 +121,8 @@
       try { r = await call('job_log', { id, from: next }); } catch { await new Promise((res) => setTimeout(res, 3000)); continue; }
       next = r.next;
       for (const l of r.lines) logAppend(`<span class="sl">${h(l)}</span>`, 'stream');
-      const byPath = new Map((r.job.files || []).map((f) => [f.path, f]));
-      for (const f of A.files) {
-        const s = byPath.get(f.path);
-        if (s) { f.status = s.status; f.detail = s.detail; }
-      }
+      // The server's list is the truth: a .zip adds the programs it held after it.
+      if (r.job.files?.length) A.files = r.job.files.map((f) => ({ path: f.path, status: f.status, detail: f.detail }));
       A.dir = r.job.out;
       if (r.job.state !== 'running') {
         A.running = false; A.webJob = null;
