@@ -98,6 +98,15 @@ The installer adds **rekit** to the Start menu: a desktop window over the same e
 - **Automatic:** drop many files, tick the steps, and get a report (and source projects)
   in `Documents\rekit\runs`.
 
+- **First launch:** a short tour (four tips on Start, four more when you open your first
+  file). Esc skips it; Help › Getting-started tour shows it again.
+- **Updates:** once a day the window asks GitHub which rekit release is newest. When a newer
+  one is out, a bar under the menu says so, with What's new and a Download link to the
+  release page. rekit never downloads or installs anything itself, and it sends no files or
+  data. Turn the check off, or check now, in Settings. The repo it checks is set at build
+  time: GitHub Actions uses its own repo, `installer\build.ps1` uses the clone's `origin`
+  remote, or set `REKIT_UPDATE_REPO=owner/name`. The repo's releases must be public.
+
 It's a Tauri app in `desktop/` (HTML/CSS/JS in `desktop/ui/`), and it runs the `rekit`
 program next to it with `--json` for everything, so the window and the command line always
 agree. Build: `cd desktop && cargo build --release` (Windows needs WebView2, built into

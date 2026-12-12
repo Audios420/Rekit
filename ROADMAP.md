@@ -79,6 +79,10 @@
 - [x] x86/x64 SLEIGH specs compiled with Ghidra's SLEIGH compiler; Apache 2.0 notices shipped
 - [ ] Next: prototypes for common Windows/libc imports; ARM specs; jump-table hints from rekit's own analysis
 
+## v0.10: first-run help (in progress)
+- [x] Update notice: daily check of GitHub Releases, bar with What's new and Download, Skip this version, Settings toggle and Check now (notify only)
+- [x] Getting-started tour on first launch (Start, then workspace on the first file), replay from Help
+
 ## Later
 - [ ] Code-sign the Windows build (removes the SmartScreen warning)
 - [ ] Mach-O parsing (headers, segments, symbols, dyld imports)

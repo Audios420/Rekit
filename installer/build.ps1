@@ -49,6 +49,16 @@ if (-not $SkipBuild) {
 if (-not $NoDesktop -and -not $SkipBuild) {
     # The window (Tauri). First build downloads its libraries: a few minutes.
     Write-Host '== cargo build --release (desktop window)' -ForegroundColor Cyan
+    # Where the window looks for new releases: this clone's GitHub repo, unless
+    # REKIT_UPDATE_REPO is already set. No GitHub remote: update checks are off.
+    if (-not $env:REKIT_UPDATE_REPO) {
+        $remote = try { (& git -C $root remote get-url origin 2>$null) } catch { $null }
+        if ($remote -match 'github\.com[:/]([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(\.git)?/?$') {
+            $env:REKIT_UPDATE_REPO = "$($Matches[1])/$($Matches[2])"
+        }
+    }
+    if ($env:REKIT_UPDATE_REPO) { Write-Host "   update checks: github.com/$($env:REKIT_UPDATE_REPO)/releases" }
+    else { Write-Host '   update checks: off (no GitHub remote; set REKIT_UPDATE_REPO=owner/name to turn them on)' }
     Push-Location (Join-Path $root 'desktop')
     & cargo build --release
     $code = $LASTEXITCODE
