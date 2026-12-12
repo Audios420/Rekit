@@ -9,7 +9,7 @@
 //! `undefined4` / `param_1` placeholders. Ghidra is still used when installed,
 //! or with `--with ghidra`.
 
-use super::{Decompiled, Response};
+use super::{prototypes, structs, Decompiled, Global, Response};
 use crate::binary::{Arch, Binary, Format};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -117,6 +117,14 @@ fn string_label(text: &str, addr: u64) -> String {
     format!("s_{body}_{addr:08x}")
 }
 
+/// Length of a short printable NUL-terminated string at `addr` (1..=64 bytes).
+fn c_string_len(data: &[u8], bin: &Binary, addr: u64) -> Option<usize> {
+    let off = bin.addr_to_offset(addr)? as usize;
+    let bytes = data.get(off..data.len().min(off + 65))?;
+    let n = bytes.iter().position(|&b| b == 0)?;
+    (n > 0 && bytes[..n].iter().all(|&b| (0x20..0x7f).contains(&b))).then_some(n)
+}
+
 pub struct Input<'a> {
     pub bin: &'a Binary,
     pub data: &'a [u8],
@@ -127,6 +135,13 @@ pub struct Input<'a> {
     pub thunks: &'a BTreeMap<u64, String>,
     /// Functions to decompile.
     pub todo: &'a [u64],
+    /// Data addresses the code refers to (sorted), and whether it takes the
+    /// address (lea) rather than reading it: tables and strings.
+    pub data_refs: &'a [(u64, bool)],
+    /// Structures to define (from [`structs::recover`]).
+    pub structs: &'a [structs::Struct],
+    /// Prototypes to lock, by function address (overrides the prototype list).
+    pub protos: &'a BTreeMap<u64, String>,
 }
 
 /// The request file the engine reads (see engine/rekit_decomp.cc).
@@ -166,9 +181,16 @@ pub fn request(input: &Input) -> Result<String, String> {
             format!("{n}_{addr:x}")
         }
     };
+    // Imports get their own names: the engine gives each one a function at a
+    // made-up address (and calls `PTR_<name>` the slot), so an import thunk
+    // in the program can carry the same plain name.
+    let mut import_used: HashSet<String> = HashSet::new();
     for i in &bin.imports {
         if let Some(slot) = i.slot {
-            let n = unique(c_name(&i.name), slot);
+            let mut n = c_name(&i.name);
+            if !import_used.insert(n.clone()) {
+                n = format!("{n}_{slot:x}");
+            }
             let _ = writeln!(r, "import {slot:#x} {n}");
         }
     }
@@ -177,16 +199,74 @@ pub fn request(input: &Input) -> Result<String, String> {
         let n = unique(c_name(name), a);
         let _ = writeln!(r, "func {a:#x} {n}");
     }
+    // Named data: scalars and (up to 64 KB) arrays and tables.
+    let mut named_data: BTreeMap<u64, u64> = BTreeMap::new();
     for s in bin
         .symbols
         .iter()
-        .filter(|s| !s.is_function && (1..=8).contains(&s.size))
+        .filter(|s| !s.is_function && (1..=0x10000).contains(&s.size) && s.addr != 0)
     {
-        if input.functions.contains_key(&s.addr) {
+        if input.functions.contains_key(&s.addr) || named_data.contains_key(&s.addr) {
             continue;
         }
         let n = unique(c_name(&s.name), s.addr);
         let _ = writeln!(r, "data {:#x} {} {n}", s.addr, s.size);
+        named_data.insert(s.addr, s.size);
+    }
+    // Unnamed data the code takes the address of: short strings in read-only
+    // data (the string scan below starts at 4 characters), and tables, sized
+    // up to the next thing the code refers to.
+    let mut short_strings: Vec<(u64, usize)> = Vec::new();
+    let refs = input.data_refs;
+    for (k, &(a, taken)) in refs.iter().enumerate() {
+        if !taken {
+            continue;
+        }
+        let Some(sec) = bin.section_for_addr(a) else {
+            continue;
+        };
+        if sec.executable || named_data.contains_key(&a) {
+            continue;
+        }
+        let covered = named_data
+            .range(..=a)
+            .next_back()
+            .is_some_and(|(&s, &n)| a < s + n);
+        if covered {
+            continue;
+        }
+        if !sec.writable {
+            if let Some(n) = c_string_len(input.data, bin, a) {
+                if n < 4 {
+                    short_strings.push((a, n));
+                }
+                continue;
+            }
+        }
+        let sec_end = sec.addr + sec.vsize.max(sec.size);
+        let next = refs.get(k + 1).map_or(u64::MAX, |r| r.0);
+        let next_sym = named_data
+            .range(a + 1..)
+            .next()
+            .map_or(u64::MAX, |(&s, _)| s);
+        let size = next.min(next_sym).min(sec_end).min(a + 0x1000) - a;
+        if size <= 8 {
+            continue; // a scalar: the engine types it from how it's used
+        }
+        let n = unique(format!("DAT_{a:08x}"), a);
+        let _ = writeln!(r, "data {a:#x} {size} {n}");
+        named_data.insert(a, size);
+    }
+    for (a, n) in short_strings {
+        let text: String = (0..n)
+            .filter_map(|i| {
+                bin.addr_to_offset(a + i as u64)
+                    .and_then(|o| input.data.get(o as usize))
+            })
+            .map(|&b| b as char)
+            .collect();
+        let label = unique(string_label(&text, a), a);
+        let _ = writeln!(r, "string {a:#x} {} {label}", n + 1);
     }
     // Strings in read-only data, so the C shows "text" instead of an address.
     let found = crate::strings::find(
@@ -214,6 +294,37 @@ pub fn request(input: &Input) -> Result<String, String> {
         }
         let n = unique(string_label(&f.text, addr), addr);
         let _ = writeln!(r, "string {addr:#x} {} {n}", f.text.len() + 1);
+    }
+    // Types and prototypes: the target's sizes, the prototype list's types,
+    // then recovered structures.
+    let windows = bin.format == Format::Pe;
+    for t in prototypes::target_typedefs(bin.bits, windows) {
+        let _ = writeln!(r, "type {t}");
+    }
+    for t in prototypes::typedefs() {
+        let _ = writeln!(r, "type {t}");
+    }
+    for s in input.structs {
+        let _ = writeln!(r, "struct {}", s.request_line());
+    }
+    // Import calls through a slot (PE IAT, ELF GOT) and import thunks / PLT stubs.
+    for i in &bin.imports {
+        if let (Some(slot), Some(d)) = (i.slot, prototypes::lookup(&i.name)) {
+            let _ = writeln!(r, "importproto {slot:#x} {d}");
+        }
+        if let (Some(slot), true) = (i.slot, crate::analysis::is_no_return(&i.name)) {
+            let _ = writeln!(r, "noreturnimport {slot:#x}");
+        }
+    }
+    for (&a, n) in input.functions {
+        if crate::analysis::is_no_return(input.thunks.get(&a).unwrap_or(n)) {
+            let _ = writeln!(r, "noreturn {a:#x}");
+        }
+        if let Some(p) = input.protos.get(&a) {
+            let _ = writeln!(r, "proto {a:#x} {p}");
+        } else if let Some(d) = prototypes::lookup(input.thunks.get(&a).unwrap_or(n)) {
+            let _ = writeln!(r, "proto {a:#x} {d}");
+        }
     }
     for a in input.todo {
         let _ = writeln!(r, "decompile {a:#x}");
@@ -290,6 +401,10 @@ pub fn decompile(engine: &Engine, input: &Input, timeout: Duration) -> Result<Re
     let out = t_out.join().unwrap_or_default();
     let err = t_err.join().unwrap_or_default();
     let _ = std::fs::remove_dir_all(&work);
+    // REKIT_DECOMP_LOG=<file>: keep the request and the engine's warnings, for debugging.
+    if let Some(log) = std::env::var_os("REKIT_DECOMP_LOG") {
+        let _ = std::fs::write(log, format!("{req}\n---- engine stderr ----\n{err}"));
+    }
     if !status.success() {
         let msg = err.trim();
         return Err(if msg.is_empty() {
@@ -314,7 +429,29 @@ pub fn decompile(engine: &Engine, input: &Input, timeout: Duration) -> Result<Re
     Ok(Response {
         delta: 0,
         functions,
+        globals: parse_globals(&out),
+        structs: input.structs.to_vec(),
     })
+}
+
+/// `@@GLOBAL <addr> <size> <name>|<type>|<suffix>` lines.
+pub fn parse_globals(out: &str) -> Vec<Global> {
+    out.lines()
+        .filter_map(|l| {
+            let rest = l.strip_prefix("@@GLOBAL ")?;
+            let mut it = rest.splitn(3, ' ');
+            let addr = parse_addr(it.next()?)?;
+            let size = it.next()?.parse().ok()?;
+            let mut parts = it.next()?.splitn(3, '|');
+            Some(Global {
+                addr,
+                size,
+                name: parts.next()?.to_string(),
+                ty: parts.next()?.to_string(),
+                suffix: parts.next().unwrap_or("").to_string(),
+            })
+        })
+        .collect()
 }
 
 fn parse_addr(s: &str) -> Option<u64> {
@@ -341,6 +478,8 @@ pub fn parse_output(
                     error: None,
                 });
             }
+        } else if cur.is_none() && line.starts_with("@@GLOBAL ") {
+            continue;
         } else if let Some(rest) = line.strip_prefix("@@ERROR ") {
             let (a, msg) = rest.split_once(' ').unwrap_or((rest, "failed"));
             if let Some(a) = parse_addr(a) {

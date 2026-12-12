@@ -15,6 +15,8 @@
 //! variables, `PATH`, or common install locations.
 
 pub mod builtin;
+pub mod prototypes;
+pub mod structs;
 
 use crate::json::{self, Json};
 use std::fs;
@@ -251,6 +253,23 @@ pub struct Response {
     /// Ghidra address minus rekit address.
     pub delta: u64,
     pub functions: Vec<Decompiled>,
+    /// Globals the code refers to, with the type the decompiler gave them
+    /// (built-in engine only; empty for Ghidra).
+    pub globals: Vec<Global>,
+    /// Structures recovered from how the code uses pointers (built-in engine).
+    pub structs: Vec<structs::Struct>,
+}
+
+/// A global variable as the decompiler sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Global {
+    pub addr: u64,
+    pub size: u64,
+    pub name: String,
+    /// C type before the name (`int`, `char *`, `undefined4`).
+    pub ty: String,
+    /// Array suffix after the name (`[16]`), or empty.
+    pub suffix: String,
 }
 
 fn hex_field(j: &Json, k: &str) -> Option<u64> {
@@ -262,7 +281,7 @@ pub fn parse_response(text: &str) -> Result<Response, String> {
     let j = json::parse(text).map_err(|e| format!("bad response from Ghidra script: {e}"))?;
     let mut r = Response {
         delta: hex_field(&j, "delta").unwrap_or(0),
-        functions: Vec::new(),
+        ..Default::default()
     };
     if let Some(Json::Arr(items)) = j.get("functions") {
         for it in items {

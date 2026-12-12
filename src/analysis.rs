@@ -211,6 +211,11 @@ const NO_RETURN: &[&str] = &[
     "terminate",
 ];
 
+/// True for imports that never return (exit, abort, ExitProcess...).
+pub fn is_no_return(name: &str) -> bool {
+    NO_RETURN.contains(&name)
+}
+
 impl Analysis {
     /// Best name for an address: function, import slot, or symbol.
     pub fn name_of(&self, bin: &Binary, addr: u64) -> Option<String> {
