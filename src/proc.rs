@@ -107,3 +107,57 @@ fn children_of(pid: u32) -> Vec<u32> {
 
 #[cfg(not(any(unix, windows)))]
 fn kill_descendants(_pid: u32) {}
+
+/// Create a new, empty, private folder in the temp directory: a random name,
+/// created with "fail if it exists" (so nobody else can have made it first,
+/// on a shared /tmp), and on Unix readable by this user only. The caller
+/// removes it when done.
+pub fn private_temp_dir(prefix: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::hash::{BuildHasher, Hasher};
+    let base = std::env::temp_dir();
+    let mut last = None;
+    for attempt in 0..16u32 {
+        // RandomState is seeded from the OS's random source.
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        h.write_u32(attempt);
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        let dir = base.join(format!("{prefix}-{:016x}", h.finish()));
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        match b.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("could not create a temp folder")))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn private_temp_dirs_are_new_and_distinct() {
+        let a = super::private_temp_dir("rekit-test").unwrap();
+        let b = super::private_temp_dir("rekit-test").unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_dir() && std::fs::read_dir(&a).unwrap().next().is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&a).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let _ = std::fs::remove_dir(&a);
+        let _ = std::fs::remove_dir(&b);
+    }
+}

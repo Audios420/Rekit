@@ -596,7 +596,6 @@ fn mcp_answers_while_a_call_runs_and_cancel_stops_it() {
     send(r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#);
     assert_eq!(read().get("id").and_then(Json::as_u64), Some(4));
 
-
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);

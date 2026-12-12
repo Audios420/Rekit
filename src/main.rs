@@ -1857,8 +1857,9 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
             if upx {
                 match decompile::which("upx") {
                     Some(upx) => {
-                        let tmp = std::env::temp_dir().join(format!("rekit-upx-{}", std::process::id()));
-                        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+                        let tmp = rekit::proc::private_temp_dir("rekit-upx")
+                            .map_err(|e| e.to_string())?;
+                        cleanup = Some(tmp.clone());
                         let unpacked = tmp.join(path.file_name().unwrap_or_default());
                         let _ = std::fs::remove_file(&unpacked);
                         let o = std::process::Command::new(upx)
@@ -1872,7 +1873,6 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
                             bytes = std::fs::read(&unpacked).map_err(|e| e.to_string())?;
                             a.file = unpacked.to_string_lossy().into_owned();
                             det.notes.push("unpacked with `upx -d` before decompiling.".into());
-                            cleanup = Some(tmp);
                         } else {
                             det.notes.push(format!(
                                 "`upx -d` failed ({}); decompiling the packed file, which mostly shows the unpacker.",

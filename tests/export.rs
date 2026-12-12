@@ -95,6 +95,12 @@ struct Env {
     dir: PathBuf,
 }
 
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 impl Env {
     fn new(tag: &str) -> Env {
         let dir = std::env::temp_dir().join(format!("rekit-exp-{tag}-{}", std::process::id()));
