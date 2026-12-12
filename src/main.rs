@@ -43,6 +43,15 @@ COMMANDS:
     decompile  Readable code: Ghidra for native code (C), ILSpy for .NET (C#)
                Needs Ghidra or ilspycmd installed; works without --features disasm.
 
+    recover    Drop in a program, get back the closest thing to its source code:
+               rekit recover FILE [--out DIR] [--detect]
+               Works out what FILE is and uses the right path: .NET and Unity (C# via
+               ILSpy), Python (PyInstaller, py2exe, .pyc via pycdc/uncompyle6), Java
+               (.jar/.class/wrapped .exe via Vineflower or CFR), scripts packed into an
+               .exe (LÖVE and other zips: the original files), native code (C via the
+               built-in decompiler). Writes RECOVERY.md saying how close it is.
+               Default folder: FILE-source next to FILE. --detect only says what FILE is.
+
     export     Source code you can build and test, written to a folder:
                rekit export FILE --out DIR [--no-build]
                .NET: a C# project (.csproj) from ILSpy; `dotnet build` compiles it.
@@ -89,8 +98,11 @@ OPTIONS:
     --no-prologue          skip the prologue scan for uncalled functions
     --no-analysis          disasm: plain listing, no function/xref analysis
     --no-project           ignore FILE.rekit.json
-    --all                  decompile: every function
-    --out <DIR>            decompile: write files there (one .c per function, or a C# project)
+    --all                  decompile: every function; recover: decompile Python libraries too
+    --pycdc <PATH>         recover: the pycdc (Decompyle++) program
+    --java-decompiler <P>  recover: Vineflower or CFR (.jar), or a launcher for one
+    --detect               recover: only say what the file is and what recovery would give
+    --out <DIR>            decompile/export/recover: write files there
     --with <TOOL>          decompile: ghidra | ilspy (default: ilspy for .NET, else ghidra)
     --ghidra <PATH>        Ghidra install folder (or set GHIDRA_INSTALL_DIR)
     --ilspy <PATH>         path to ilspycmd
@@ -103,6 +115,7 @@ OPTIONS:
 Numbers accept decimal or 0x-prefixed hex.
 ";
 
+#[derive(Clone)]
 struct Args {
     command: String,
     file: String,
@@ -131,6 +144,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--timeout",
     "--dir",
     "--rules",
+    "--pycdc",
+    "--java-decompiler",
 ];
 const BOOL_FLAGS: &[&str] = &[
     "--json",
@@ -143,6 +158,7 @@ const BOOL_FLAGS: &[&str] = &[
     "--all",
     "--fresh",
     "--force",
+    "--detect",
 ];
 
 impl Args {
@@ -322,6 +338,8 @@ fn main() -> ExitCode {
     };
     let result = if args.command == "batch" {
         cmd_batch(&args)
+    } else if args.command == "recover" {
+        cmd_recover(&args)
     } else {
         run(&args)
     };
@@ -1297,7 +1315,6 @@ fn native_decompile(
 }
 
 fn cmd_export(bin: &Binary, data: &[u8], args: &Args, json: bool) -> Result<(), String> {
-    use rekit::export;
     let out_dir = std::path::PathBuf::from(
         args.str("--out")
             .ok_or("export needs --out DIR (a new or empty folder)")?,
@@ -1315,14 +1332,37 @@ fn cmd_export(bin: &Binary, data: &[u8], args: &Args, json: bool) -> Result<(), 
         ));
     }
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+    let (j, lines) = export_into(&args.file, bin, data, args, &out_dir, None)?;
+    if json {
+        out!("{}", j.pretty());
+    } else {
+        for l in lines {
+            out!("{l}");
+        }
+    }
+    Ok(())
+}
+
+/// The work of `rekit export` (also used by `rekit recover`): returns the JSON
+/// summary and the human-readable lines. `with` overrides `--with`.
+fn export_into(
+    file: &str,
+    bin: &Binary,
+    data: &[u8],
+    args: &Args,
+    out_dir: &std::path::Path,
+    with: Option<&str>,
+) -> Result<(Json, Vec<String>), String> {
+    use rekit::export;
+    let mut lines: Vec<String> = Vec::new();
     let timeout = std::time::Duration::from_secs(args.num("--timeout")?.unwrap_or(3600).max(1));
-    let stem = std::path::Path::new(&args.file)
+    let stem = std::path::Path::new(file)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "recovered".into());
     let project = export::c_ident(&stem.to_lowercase());
 
-    let use_ilspy = match args.str("--with") {
+    let use_ilspy = match with.or(args.str("--with")) {
         Some("ilspy") => true,
         Some("ghidra" | "builtin") => false,
         Some(other) => {
@@ -1339,7 +1379,7 @@ fn cmd_export(bin: &Binary, data: &[u8], args: &Args, json: bool) -> Result<(), 
         eprintln!("ILSpy: writing a C# project...");
         decompile::run_ilspy(
             &ilspy,
-            std::path::Path::new(&args.file),
+            std::path::Path::new(file),
             IlspyMode::Project(&src),
             timeout,
         )?;
@@ -1370,7 +1410,7 @@ fn cmd_export(bin: &Binary, data: &[u8], args: &Args, json: bool) -> Result<(), 
         }
         let mut md = format!(
             "# Recovered source: {}\n\nA C# project written by ILSpy (`rekit export`). .NET keeps names, types and\nmethod bodies, so this is close to the original source: comments and local\nvariable names are what's lost.\n\n## Build and test\n\n```\ncd src\ndotnet build\ndotnet run\n```\n\nTo test, add a test project next to it (`dotnet new xunit -o tests`, then\n`dotnet add tests reference src/{}`) and call the game's classes directly.\n",
-            args.file,
+            file,
             csproj.as_deref().unwrap_or("<project>.csproj")
         );
         match &build {
@@ -1386,24 +1426,26 @@ fn cmd_export(bin: &Binary, data: &[u8], args: &Args, json: bool) -> Result<(), 
             None => md.push_str("\n## Compile check\n\nNot run (`dotnet` not found, or --no-build). Install the .NET SDK, then `dotnet build` in `src/`.\n"),
         }
         std::fs::write(out_dir.join("BUILD_REPORT.md"), md).map_err(|e| e.to_string())?;
-        if json {
+        {
             let mut j = Json::obj()
                 .field("language", "csharp")
                 .field("dir", out_dir.display().to_string())
                 .field("csproj", csproj.unwrap_or_default());
-            if let Some((ok, _)) = build {
-                j = j.field("builds", ok);
+            if let Some((ok, _)) = &build {
+                j = j.field("builds", *ok);
             }
-            out!("{}", j.build().pretty());
-        } else {
-            out!("wrote a C# project to {}", src.display());
-            match build {
-                Some((true, _)) => out!("dotnet build: OK"),
-                Some((false, e)) => out!("dotnet build: {} error(s), see BUILD_REPORT.md", e.len()),
-                None => out!("not compiled: install the .NET SDK and run `dotnet build` in src/"),
-            }
+            lines.push(format!("wrote a C# project to {}", src.display()));
+            lines.push(match build {
+                Some((true, _)) => "dotnet build: OK".to_string(),
+                Some((false, e)) => {
+                    format!("dotnet build: {} error(s), see BUILD_REPORT.md", e.len())
+                }
+                None => {
+                    "not compiled: install the .NET SDK and run `dotnet build` in src/".to_string()
+                }
+            });
+            return Ok((j.build(), lines));
         }
-        return Ok(());
     }
 
     // Native: decompile every function, then turn the C into a project.
@@ -1417,7 +1459,7 @@ fn cmd_export(bin: &Binary, data: &[u8], args: &Args, json: bool) -> Result<(), 
             import_names.insert(format!("{}::{}", i.library.to_uppercase(), i.name));
         }
     }
-    let layout = export::write_native_project(&out_dir, &project, &resp.functions, &import_names)?;
+    let layout = export::write_native_project(out_dir, &project, &resp.functions, &import_names)?;
     let cc = if args.has("--no-build") {
         None
     } else {
@@ -1433,11 +1475,11 @@ fn cmd_export(bin: &Binary, data: &[u8], args: &Args, json: bool) -> Result<(), 
         }
         None => None,
     };
-    let report = export::report(&layout, &args.file, checks.as_ref(), cc.as_deref());
+    let report = export::report(&layout, file, checks.as_ref(), cc.as_deref());
     std::fs::write(out_dir.join("BUILD_REPORT.md"), report).map_err(|e| e.to_string())?;
 
     let ok = checks.as_ref().map(|c| c.0.iter().filter(|r| r.ok).count());
-    if json {
+    {
         let mut j = Json::obj()
             .field("language", "c")
             .field("dir", out_dir.display().to_string())
@@ -1448,22 +1490,372 @@ fn cmd_export(bin: &Binary, data: &[u8], args: &Args, json: bool) -> Result<(), 
         if let Some(ok) = ok {
             j = j.field("compile", ok as u64);
         }
-        out!("{}", j.build().pretty());
-    } else {
-        out!(
+        lines.push(format!(
             "wrote a C project to {}: {} functions, {} globals, {} imports declared",
             out_dir.display(),
             layout.functions.len(),
             layout.globals,
             layout.imports.len()
-        );
-        match ok {
-            Some(ok) => out!(
+        ));
+        lines.push(match ok {
+            Some(ok) => format!(
                 "{ok} of {} functions compile; the rest are listed in BUILD_REPORT.md",
                 layout.functions.len()
             ),
-            None => out!("not compile-checked (no C compiler found); see BUILD_REPORT.md"),
+            None => "not compile-checked (no C compiler found); see BUILD_REPORT.md".to_string(),
+        });
+        Ok((j.build(), lines))
+    }
+}
+
+// ------------------------------------------------------------------ recover
+
+fn kind_key(k: &rekit::recover::Kind) -> &'static str {
+    use rekit::recover::Kind;
+    match k {
+        Kind::DotNet => "dotnet",
+        Kind::Unity { .. } => "unity",
+        Kind::Il2Cpp { .. } => "unity-il2cpp",
+        Kind::PyInstaller => "pyinstaller",
+        Kind::Pyc => "pyc",
+        Kind::PythonZip { .. } => "python-zip",
+        Kind::Jar => "jar",
+        Kind::Class => "class",
+        Kind::JavaExe => "java-exe",
+        Kind::ScriptZip { .. } => "script-zip",
+        Kind::Native => "native",
+        Kind::Unknown => "unknown",
+    }
+}
+
+fn cmd_recover(args: &Args) -> Result<(), String> {
+    use rekit::recover::{self, java, python, Fidelity, Kind, Writer};
+    use std::path::{Path, PathBuf};
+    let json = args.has("--json");
+    let path = Path::new(&args.file);
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", args.file))?;
+    if meta.is_dir() {
+        return Err(format!(
+            "{} is a folder: drop the game's .exe (or .jar, .pyc...) instead",
+            args.file
+        ));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!("file is larger than {} GiB", MAX_FILE_BYTES >> 30));
+    }
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", args.file))?;
+    let mut det = recover::detect(path, &data);
+    let timeout = std::time::Duration::from_secs(args.num("--timeout")?.unwrap_or(3600).max(1));
+    let py_tools = python::Tools::find(args.str("--pycdc"));
+    let java_tools = java::Tools::find(args.str("--java-decompiler"));
+
+    // What each path needs, and whether it's here.
+    let needs: Vec<(&str, bool)> = match &det.kind {
+        Kind::DotNet | Kind::Unity { .. } => {
+            vec![(
+                "ilspycmd",
+                decompile::find_ilspy(args.str("--ilspy")).is_ok(),
+            )]
         }
+        Kind::PyInstaller | Kind::Pyc | Kind::PythonZip { .. } => vec![(
+            "Python decompiler (pycdc or uncompyle6)",
+            py_tools.pycdc.is_some()
+                || py_tools.uncompyle6.is_some()
+                || py_tools.decompyle3.is_some(),
+        )],
+        Kind::Jar | Kind::Class | Kind::JavaExe => vec![
+            ("Java", java_tools.java.is_some()),
+            ("Vineflower or CFR", java_tools.decompiler.is_some()),
+        ],
+        Kind::Native | Kind::Il2Cpp { .. } => vec![(
+            "decompiler (built-in or Ghidra)",
+            decompile::builtin::find_engine().is_some()
+                || decompile::find_ghidra(args.str("--ghidra")).is_ok(),
+        )],
+        _ => vec![],
+    };
+    let needs_json = || {
+        Json::Arr(
+            needs
+                .iter()
+                .map(|(n, ok)| Json::obj().field("tool", *n).field("found", *ok).build())
+                .collect(),
+        )
+    };
+
+    if args.has("--detect") {
+        if json {
+            out!(
+                "{}",
+                Json::obj()
+                    .field("kind", kind_key(&det.kind))
+                    .field("what", det.what.clone())
+                    .field("language", det.language)
+                    .field("fidelity", det.fidelity.key())
+                    .field("explain", det.fidelity.explain())
+                    .field("notes", det.notes.clone())
+                    .field("needs", needs_json())
+                    .build()
+                    .pretty()
+            );
+        } else {
+            out!("{}: {}", args.file, det.what);
+            out!(
+                "Recovers   {} ({})",
+                if det.language.is_empty() {
+                    "nothing"
+                } else {
+                    det.language
+                },
+                det.fidelity.key()
+            );
+            out!("           {}", det.fidelity.explain());
+            for (n, ok) in &needs {
+                out!(
+                    "Needs      {n}: {}",
+                    if *ok { "found" } else { "NOT FOUND" }
+                );
+            }
+            for n in &det.notes {
+                out!("  * {n}");
+            }
+        }
+        return Ok(());
+    }
+
+    match &det.kind {
+        Kind::Unknown => return Err(format!("can't recover source from {}: {}", args.file, det.what)),
+        Kind::Il2Cpp { game_assembly } => {
+            return Err(format!(
+                "{} is a Unity game built with IL2CPP: its C# was compiled to machine code in {}, so there is no C# to recover. \
+                 Il2CppDumper recovers the class and method names; `rekit export {}` gives C for the code.",
+                args.file,
+                game_assembly.display(),
+                game_assembly.display()
+            ))
+        }
+        _ => {}
+    }
+
+    let out_dir = match args.str("--out") {
+        Some(o) => PathBuf::from(o),
+        None => recover::default_out_dir(path),
+    };
+    if out_dir.is_dir()
+        && std::fs::read_dir(&out_dir)
+            .map_err(|e| e.to_string())?
+            .next()
+            .is_some()
+        && !args.has("--force")
+    {
+        return Err(format!(
+            "{} is not empty (use --force to write into it anyway)",
+            out_dir.display()
+        ));
+    }
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+    eprintln!("{}: {}", args.file, det.what);
+    eprintln!("writing to {}", out_dir.display());
+
+    let mut layout = String::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut exports: Vec<Json> = Vec::new();
+    let mut outcome: Option<recover::Outcome> = None;
+    let mut cleanup: Option<PathBuf> = None;
+
+    match det.kind.clone() {
+        Kind::DotNet | Kind::Native => {
+            let mut a = args.clone();
+            let mut bytes = data.clone();
+            let bin0 = binary::parse(&data).map_err(|e| e.to_string())?;
+            let upx = bin0.sections.iter().any(|s| {
+                s.name.eq_ignore_ascii_case("UPX0") || s.name.eq_ignore_ascii_case("UPX1")
+            });
+            if upx {
+                match decompile::which("upx") {
+                    Some(upx) => {
+                        let tmp = std::env::temp_dir().join(format!("rekit-upx-{}", std::process::id()));
+                        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+                        let unpacked = tmp.join(path.file_name().unwrap_or_default());
+                        let _ = std::fs::remove_file(&unpacked);
+                        let o = std::process::Command::new(upx)
+                            .arg("-d")
+                            .arg("-o")
+                            .arg(&unpacked)
+                            .arg(path)
+                            .output()
+                            .map_err(|e| e.to_string())?;
+                        if o.status.success() {
+                            bytes = std::fs::read(&unpacked).map_err(|e| e.to_string())?;
+                            a.file = unpacked.to_string_lossy().into_owned();
+                            det.notes.push("unpacked with `upx -d` before decompiling.".into());
+                            cleanup = Some(tmp);
+                        } else {
+                            det.notes.push(format!(
+                                "`upx -d` failed ({}); decompiling the packed file, which mostly shows the unpacker.",
+                                String::from_utf8_lossy(&o.stderr).trim()
+                            ));
+                        }
+                    }
+                    None => det.notes.push(
+                        "UPX is not installed, so the packed file was decompiled as is: expect mostly the unpacker. \
+                         Install UPX (`winget install upx`) and recover again."
+                            .into(),
+                    ),
+                }
+            }
+            let bin = binary::parse(&bytes).map_err(|e| e.to_string())?;
+            let r = export_into(&a.file, &bin, &bytes, &a, &out_dir, None);
+            if let Some(t) = &cleanup {
+                let _ = std::fs::remove_dir_all(t);
+            }
+            let (j, l) = r?;
+            exports.push(j);
+            lines.extend(l);
+            layout = if det.kind == Kind::DotNet {
+                "- `src/`: a C# project (`.csproj`). `cd src && dotnet build` compiles it.\n- `BUILD_REPORT.md`: whether it compiles, and what to fix if not.\n".into()
+            } else {
+                "- `src/*.c`: one file per function; `app/main.c` calls the program's `main`.\n- `include/`: Ghidra's types, globals, structs and prototypes.\n- `Makefile`, `CMakeLists.txt`: `make run` builds what compiles and runs it.\n- `BUILD_REPORT.md`: which functions compile, and the first error of each that doesn't.\n".into()
+            };
+        }
+        Kind::Unity { assemblies } => {
+            for asm in &assemblies {
+                let name = asm
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let adata = std::fs::read(asm).map_err(|e| format!("{}: {e}", asm.display()))?;
+                let bin = binary::parse(&adata).map_err(|e| format!("{}: {e}", asm.display()))?;
+                let sub = out_dir.join(&name);
+                std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+                let mut a = args.clone();
+                a.file = asm.to_string_lossy().into_owned();
+                eprintln!("{name}: decompiling with ILSpy...");
+                let (j, l) = export_into(&a.file, &bin, &adata, &a, &sub, Some("ilspy"))?;
+                exports.push(j);
+                lines.extend(l);
+                layout.push_str(&format!(
+                    "- `{name}/src/`: {name}.dll as a C# project (`{name}/BUILD_REPORT.md` has the compile check).\n"
+                ));
+            }
+            det.notes.push(
+                "Unity scenes, prefabs and assets aren't code; tools like AssetRipper turn the _Data folder back into a Unity project."
+                    .into(),
+            );
+        }
+        Kind::PyInstaller | Kind::Pyc | Kind::PythonZip { .. } => {
+            let bundle = match &det.kind {
+                Kind::PyInstaller => python::read_pyinstaller(&data)?,
+                Kind::Pyc => python::single(path, &data),
+                _ => python::read_zip(&rekit::zip::Zip::open(&data)?),
+            };
+            let mut w = Writer::new(&out_dir);
+            let o = python::recover(
+                &bundle,
+                &mut w,
+                &py_tools,
+                &python::Opts {
+                    all: args.has("--all"),
+                    timeout: std::time::Duration::from_secs(
+                        args.num("--timeout")?.unwrap_or(300).max(1),
+                    ),
+                },
+            );
+            layout = "- `src/`: your Python modules as .py files (entry scripts at the top).\n- `pyc/`: the bytecode of every module, as normal .pyc files; library modules are in `pyc/lib/`.\n- `files/`: data files that were bundled (images, sounds, levels).\n".into();
+            lines.push(o.summary("Python modules"));
+            outcome = Some(o);
+        }
+        Kind::Jar | Kind::Class | Kind::JavaExe => {
+            let input = if det.kind == Kind::JavaExe {
+                let z = rekit::zip::Zip::open(&data)?;
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "program".into());
+                let jar = out_dir.join(format!("{stem}.jar"));
+                std::fs::write(&jar, z.bytes()).map_err(|e| e.to_string())?;
+                layout.push_str(&format!("- `{stem}.jar`: the jar that was inside the .exe (it runs with `java -jar`).\n"));
+                jar
+            } else {
+                path.to_path_buf()
+            };
+            let o = java::recover(&input, &out_dir, &java_tools, timeout);
+            layout.push_str("- `src/`: the Java source, one .java file per class, in package folders, with the jar's resources.\n");
+            lines.push(o.summary("Java classes"));
+            outcome = Some(o);
+        }
+        Kind::ScriptZip { language, .. } => {
+            let z = rekit::zip::Zip::open(&data)?;
+            let mut w = Writer::new(&out_dir);
+            let o = recover::extract_zip(&z, &mut w, "src");
+            layout = format!("- `src/`: the {language} source files and assets exactly as they were packed into the program.\n");
+            if language.contains("LÖVE") {
+                det.notes
+                    .push("A LÖVE game: run it with `love src` (https://love2d.org).".into());
+            }
+            lines.push(format!(
+                "{}, plus {} other files",
+                o.summary("source files"),
+                o.extra_files
+            ));
+            outcome = Some(o);
+        }
+        Kind::Unknown | Kind::Il2Cpp { .. } => unreachable!(),
+    }
+
+    // Nothing decompiled at all: say so in the fidelity line.
+    if let Some(o) = &outcome {
+        if !o.items.is_empty()
+            && o.items.iter().all(|i| {
+                i.status == recover::Status::Failed || i.status == recover::Status::Extracted
+            })
+        {
+            det.fidelity = Fidelity::None;
+        }
+    }
+    let report = recover::report(&args.file, &det, outcome.as_ref(), &layout, &[]);
+    let report_path = out_dir.join("RECOVERY.md");
+    std::fs::write(&report_path, report).map_err(|e| e.to_string())?;
+
+    if json {
+        let mut j = Json::obj()
+            .field("ok", true)
+            .field("file", args.file.clone())
+            .field("kind", kind_key(&det.kind))
+            .field("what", det.what.clone())
+            .field("language", det.language)
+            .field("fidelity", det.fidelity.key())
+            .field("explain", det.fidelity.explain())
+            .field("dir", out_dir.display().to_string())
+            .field("report", report_path.display().to_string())
+            .field("notes", det.notes.clone())
+            .field("needs", needs_json());
+        if !exports.is_empty() {
+            j = j.field("export", Json::Arr(exports));
+        }
+        if let Some(o) = &outcome {
+            j = j
+                .field("result", o.to_json())
+                .field("next_steps", o.next_steps.clone())
+                .field("result_notes", o.notes.clone());
+        }
+        out!("{}", j.build().pretty());
+    } else {
+        out!("{}: {}", args.file, det.what);
+        out!(
+            "How close: {} ({})",
+            det.fidelity.key(),
+            det.fidelity.explain()
+        );
+        for l in &lines {
+            out!("{l}");
+        }
+        if let Some(o) = &outcome {
+            for s in &o.next_steps {
+                out!("next: {s}");
+            }
+        }
+        out!("wrote {} (see RECOVERY.md)", out_dir.display());
     }
     Ok(())
 }

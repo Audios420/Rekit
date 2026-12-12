@@ -21,6 +21,7 @@
         <button class="menu-btn" aria-haspopup="true" aria-expanded="false">File</button>
         <div class="menu-list" role="menu">
           <button role="menuitem" data-act="open">Open…<span class="kbd">Ctrl O</span></button>
+          <button role="menuitem" data-act="recover">Recover source…</button>
           <button role="menuitem" data-act="export" data-needs-file>Export source…</button>
           <button role="menuitem" data-act="close" data-needs-file>Close file</button>
         </div>
@@ -72,11 +73,19 @@
         <p class="muted">Windows .exe and .dll, Linux ELF. rekit finds what it was built with, every function, its strings and imports, then opens it in the workspace.</p>
       </div>
       <div class="start-row">
-        <button id="drop" class="dropzone" data-tour="drop">
-          <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#4c9dff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4"/><path d="M7 9l5-5 5 5"/><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>
-          <span class="drop-title">Drop a file here</span>
-          <span class="muted">or click to browse · nothing leaves this computer</span>
-        </button>
+        <div class="drops">
+          <button id="drop" class="dropzone" data-tour="drop">
+            <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#4c9dff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4"/><path d="M7 9l5-5 5 5"/><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>
+            <span class="drop-title">Open to take apart</span>
+            <span class="muted">Drop a file here, or click to browse. Functions, strings, decompile, hex.</span>
+          </button>
+          <button id="recover-drop" class="dropzone">
+            <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#4c9dff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 7l-5 5 5 5"/><path d="M16 7l5 5-5 5"/><path d="M13.5 4l-3 16"/></svg>
+            <span class="drop-title">Get the source back</span>
+            <span class="muted">Drop a game or program. rekit works out what it was made with and writes its source code to a folder.</span>
+          </button>
+          <span class="muted small drops-foot">Nothing leaves this computer.</span>
+        </div>
         <div class="recent">
           <h2 class="label">RECENT</h2>
           <div id="recent-list"></div>
@@ -95,6 +104,7 @@
       <span class="mono muted small" id="ws-facts"></span>
       <div class="grow"></div>
       <button class="link" data-act="open">Open another file</button>
+      <button class="secondary" data-act="recover-open">Recover source</button>
       <button class="primary" data-act="export" data-tour="export">Export source</button>
     </div>
     <div class="panes">
@@ -190,6 +200,28 @@
       <button class="secondary" id="auto-open" hidden>Open results folder</button>
       <button class="secondary" data-act="auto-close">Close</button>
       <button class="primary" id="auto-run">Start</button>
+    </div>
+  </div>
+</div>
+
+<!-- RECOVER -->
+<div id="recover" class="overlay" hidden>
+  <div class="dialog narrow" role="dialog" aria-modal="true" aria-labelledby="rec-title">
+    <div class="dialog-head">
+      <h1 id="rec-title">Recover source</h1>
+      <span class="chip chip-blue" id="rec-kind"></span>
+      <div class="grow"></div>
+      <button class="icon-btn" data-act="recover-close" aria-label="Close">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="dialog-body column" id="rec-body"></div>
+    <div class="dialog-foot">
+      <span class="muted small" id="rec-foot"></span>
+      <div class="grow"></div>
+      <button class="secondary" id="rec-open" hidden>Open folder</button>
+      <button class="secondary" id="rec-where">Choose folder…</button>
+      <button class="primary" id="rec-run">Recover</button>
     </div>
   </div>
 </div>
