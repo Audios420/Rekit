@@ -332,8 +332,7 @@ pub fn run_logged(
             return Ok(status);
         }
         if start.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::proc::kill_tree(&mut child);
             return Err(format!(
                 "timed out after {}s (raise it with --timeout)",
                 timeout.as_secs()

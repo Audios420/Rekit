@@ -3,11 +3,13 @@
 //! Reads the ELF header, section headers, and the static (.symtab) and dynamic
 //! (.dynsym) symbol tables. Undefined dynamic symbols become imports.
 
-use super::{Arch, Binary, Format, FuncHint, Import, ParseError, Section, Symbol};
+use super::{
+    Arch, Binary, Format, FuncHint, Import, ParseError, Section, Symbol, MAX_IMPORTS, MAX_SYMBOLS,
+};
 use crate::reader::{Endian, Reader};
+use std::collections::HashSet;
 
 const MAX_SECTIONS: u64 = 4096;
-const MAX_SYMBOLS: u64 = 1_000_000;
 const MAX_NAME: usize = 1024;
 
 const SHT_SYMTAB: u32 = 2;
@@ -208,11 +210,20 @@ pub fn parse(data: &[u8]) -> Result<Binary, ParseError> {
         .find(|s| s.kind == SHT_GNU_VERSYM)
         .map(|s| s.offset);
 
-    // Symbols
+    // Symbols. A crafted file can list the same table many times, or give a
+    // tiny entry size so entries overlap; either way a small file would expand
+    // into billions of symbols. So: only the real entry size, each table once,
+    // and one budget for entries scanned and kept across all tables.
     let mut saw_symtab = false;
+    let want_ent = if wide { 24 } else { 16 };
+    let mut tables_seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut names_seen: HashSet<String> = HashSet::new();
+    let mut scan_budget = MAX_SYMBOLS * 4;
+    let mut capped = false;
+    let mut bad_ent = 0usize;
     // .dynsym index -> position in b.imports, for relocation lookup below.
     let mut dyn_import: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
-    for sh in shs
+    'tables: for sh in shs
         .iter()
         .filter(|s| s.kind == SHT_SYMTAB || s.kind == SHT_DYNSYM)
     {
@@ -220,15 +231,22 @@ pub fn parse(data: &[u8]) -> Result<Binary, ParseError> {
         let Some(strtab) = shs.get(sh.link as usize) else {
             continue;
         };
-        let ent = if sh.entsize != 0 {
-            sh.entsize
-        } else if wide {
-            24
-        } else {
-            16
-        };
-        let count = (sh.size / ent).min(MAX_SYMBOLS);
+        if sh.entsize != 0 && sh.entsize != want_ent {
+            bad_ent += 1;
+            continue;
+        }
+        if !tables_seen.insert((sh.offset, sh.size)) {
+            continue;
+        }
+        let ent = want_ent;
+        let count = (sh.size / ent).min(MAX_SYMBOLS as u64);
         for i in 1..count {
+            if scan_budget == 0 || b.symbols.len() >= MAX_SYMBOLS || b.imports.len() >= MAX_IMPORTS
+            {
+                capped = true;
+                break 'tables;
+            }
+            scan_budget -= 1;
             let o = sh.offset + i * ent;
             let (name_off, info, shndx, value, size) = if wide {
                 let Ok(n) = r.u32(o) else { break };
@@ -271,10 +289,9 @@ pub fn parse(data: &[u8]) -> Result<Binary, ParseError> {
                         slot: None,
                     });
                 }
-            } else if (sym_type == 2 || sym_type == 1)
-                && value != 0
-                && b.symbol_named(&name).is_none()
+            } else if (sym_type == 2 || sym_type == 1) && value != 0 && !names_seen.contains(&name)
             {
+                names_seen.insert(name.clone());
                 b.symbols.push(Symbol {
                     name,
                     addr: value,
@@ -283,6 +300,16 @@ pub fn parse(data: &[u8]) -> Result<Binary, ParseError> {
                 });
             }
         }
+    }
+    if bad_ent > 0 {
+        b.warnings.push(format!(
+            "skipped {bad_ent} symbol table(s) whose entry size isn't {want_ent} bytes"
+        ));
+    }
+    if capped {
+        b.warnings.push(format!(
+            "symbol tables are larger than rekit's limit ({MAX_SYMBOLS} symbols, {MAX_IMPORTS} imports); the rest were skipped"
+        ));
     }
     // Relocations against .dynsym tell us which GOT slot each import lands in.
     // PLT stubs and `call [rip+X]` (-fno-plt) jump through those slots.
@@ -298,7 +325,7 @@ pub fn parse(data: &[u8]) -> Result<Binary, ParseError> {
                 (false, true) => 12,
                 (false, false) => 8,
             };
-            for k in 0..(sh.size / ent).min(MAX_SYMBOLS) {
+            for k in 0..(sh.size / ent).min(MAX_SYMBOLS as u64) {
                 let o = sh.offset + k * ent;
                 let (Ok(r_offset), Ok(info)) =
                     (r.word(o, wide), r.word(o + if wide { 8 } else { 4 }, wide))

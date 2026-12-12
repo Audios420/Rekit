@@ -5,7 +5,54 @@ pub mod elf;
 pub mod pe;
 
 use crate::json::{hex, Json};
+use std::collections::HashMap;
 use std::fmt;
+
+/// Most symbols any parser keeps from one file, across all its tables.
+pub const MAX_SYMBOLS: usize = 1_000_000;
+/// Most imports any parser keeps from one file. Real programs import a few
+/// thousand at most; the cap stops a small crafted file from expanding into
+/// hundreds of millions of entries.
+pub const MAX_IMPORTS: usize = 200_000;
+
+/// Lookups by address and by name over `Binary::symbols`, built once so that
+/// per-instruction and per-function lookups don't scan every symbol.
+#[derive(Debug, Default, Clone)]
+pub struct SymbolIndex {
+    /// Address -> first symbol there (any kind).
+    any_at: HashMap<u64, usize>,
+    /// Address -> first function symbol there.
+    func_at: HashMap<u64, usize>,
+    /// Name -> first symbol with that name.
+    named: HashMap<String, usize>,
+}
+
+impl SymbolIndex {
+    pub fn new(symbols: &[Symbol]) -> Self {
+        let mut ix = SymbolIndex::default();
+        for (i, s) in symbols.iter().enumerate() {
+            ix.any_at.entry(s.addr).or_insert(i);
+            if s.is_function {
+                ix.func_at.entry(s.addr).or_insert(i);
+            }
+            ix.named.entry(s.name.clone()).or_insert(i);
+        }
+        ix
+    }
+
+    /// Index of the first symbol at `addr` (functions only if `func_only`).
+    pub fn at(&self, addr: u64, func_only: bool) -> Option<usize> {
+        if func_only {
+            self.func_at.get(&addr).copied()
+        } else {
+            self.any_at.get(&addr).copied()
+        }
+    }
+
+    pub fn named(&self, name: &str) -> Option<usize> {
+        self.named.get(name).copied()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -180,34 +227,39 @@ impl Binary {
             .sections
             .iter()
             .find(|s| s.size > 0 && addr >= s.addr && addr < s.addr.saturating_add(s.size))?;
-        Some(s.offset + (addr - s.addr))
+        s.offset.checked_add(addr - s.addr)
     }
 
     /// Translate a file offset into a virtual address (inverse of `addr_to_offset`).
     pub fn offset_to_addr(&self, off: u64) -> Option<u64> {
-        let s = self
-            .sections
-            .iter()
-            .find(|s| s.size > 0 && s.addr != 0 && off >= s.offset && off < s.offset + s.size)?;
-        Some(s.addr + (off - s.offset))
+        let s = self.sections.iter().find(|s| {
+            s.size > 0 && s.addr != 0 && off >= s.offset && off < s.offset.saturating_add(s.size)
+        })?;
+        s.addr.checked_add(off - s.offset)
     }
 
     /// True if `addr` is inside an executable section backed by file bytes.
     pub fn is_code(&self, addr: u64) -> bool {
-        self.sections
-            .iter()
-            .any(|s| s.executable && s.size > 0 && addr >= s.addr && addr < s.addr + s.size)
+        self.sections.iter().any(|s| {
+            s.executable && s.size > 0 && addr >= s.addr && addr < s.addr.saturating_add(s.size)
+        })
     }
 
     pub fn section_for_addr(&self, addr: u64) -> Option<&Section> {
         self.sections.iter().find(|s| s.contains_addr(addr))
     }
 
+    /// Build lookups over `symbols`. Build it again after changing `symbols`.
+    pub fn symbol_index(&self) -> SymbolIndex {
+        SymbolIndex::new(&self.symbols)
+    }
+
     pub fn symbol_named(&self, name: &str) -> Option<&Symbol> {
         self.symbols.iter().find(|s| s.name == name)
     }
 
-    /// Nearest symbol at or below `addr`, for labelling disassembly.
+    /// Function symbol exactly at `addr`, for labelling disassembly. Scans every
+    /// symbol: for many lookups, use `symbol_index()` once instead.
     pub fn symbol_at(&self, addr: u64) -> Option<&Symbol> {
         self.symbols
             .iter()

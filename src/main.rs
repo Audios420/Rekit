@@ -74,12 +74,15 @@ COMMANDS:
 
     rename     rekit rename FILE <address|name> <new_name>
     comment    rekit comment FILE <address|name> <text>   (empty text removes it)
+               Put -- before text that starts with --:
+               rekit comment FILE 0x401000 -- \"--- TODO\"
     notes      List your names and comments for FILE
                Saved in FILE.rekit.json and used by every command.
 
     disasm, functions, xrefs, callgraph and cfg need a build with --features disasm.
 
 OPTIONS:
+    --                     End of options: everything after is FILE or text
     --json                 Machine-readable output
     --min <N>              strings: minimum length (default 4)
     --encoding <E>         strings: ascii | utf16 | all (default all)
@@ -106,7 +109,7 @@ OPTIONS:
     --with <TOOL>          decompile: ghidra | ilspy (default: ilspy for .NET, else ghidra)
     --ghidra <PATH>        Ghidra install folder (or set GHIDRA_INSTALL_DIR)
     --ilspy <PATH>         path to ilspycmd
-    --fresh                decompile: re-import into Ghidra instead of using the cache
+    --fresh                ignore cached results: re-analyze, and (decompile) re-import into Ghidra
     --timeout <SECS>       decompile: limit per tool run (default 1800)
     --dir <DIR>            batch: the batch folder (default: current folder)
     --rules <FILE>         batch: rules file (default: DIR/rekit-batch.json)
@@ -169,8 +172,18 @@ impl Args {
         let mut file = None;
         let mut rest = Vec::new();
         let mut flags = BTreeMap::new();
+        let mut only_positional = false;
         while let Some(a) = it.next() {
-            if VALUE_FLAGS.contains(&a.as_str()) {
+            if only_positional {
+                if file.is_none() {
+                    file = Some(a);
+                } else {
+                    rest.push(a);
+                }
+            } else if a == "--" {
+                // End of options: everything after is FILE / text, even "--json".
+                only_positional = true;
+            } else if VALUE_FLAGS.contains(&a.as_str()) {
                 let v = it.next().ok_or_else(|| format!("{a} needs a value"))?;
                 flags.insert(a, Some(v));
             } else if BOOL_FLAGS.contains(&a.as_str()) {
@@ -673,7 +686,7 @@ fn analyze(bin: &Binary, data: &[u8], args: &Args) -> Result<Analysis, String> {
         prologue_scan: !args.has("--no-prologue"),
         ..Default::default()
     };
-    let mut an = analysis::analyze(bin, data, dec.as_ref(), limits)?;
+    let mut an = analysis_cached(bin, data, dec.as_ref(), limits, !args.has("--fresh"))?;
     for w in &an.warnings {
         eprintln!("warning: {w}");
     }
@@ -682,6 +695,82 @@ fn analyze(bin: &Binary, data: &[u8], args: &Args) -> Result<Analysis, String> {
         p.apply(&mut an);
     }
     Ok(an)
+}
+
+/// Analyses that took at least this long are saved, so the next command on
+/// the same file (each MCP call, each click in the window) loads it instead.
+const CACHE_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
+/// Most analyses kept in the cache, by count and total size; the oldest go first.
+const CACHE_KEEP: usize = 64;
+const CACHE_KEEP_BYTES: u64 = 2 << 30;
+
+/// `analysis::analyze`, through a per-user cache keyed by the file's SHA-256,
+/// rekit's version and the limits. A damaged or old cache file is ignored.
+fn analysis_cached(
+    bin: &Binary,
+    data: &[u8],
+    dec: &dyn rekit::decode::InsnDecoder,
+    limits: analysis::Limits,
+    use_cache: bool,
+) -> Result<Analysis, String> {
+    let dir = rekit::decompile::cache_root().join("analysis");
+    let key = format!(
+        "{}-{}-{}{}-{}-{}.bin",
+        rekit::hash::sha256_hex(data),
+        env!("CARGO_PKG_VERSION"),
+        if limits.prologue_scan { "p" } else { "n" },
+        limits.max_functions,
+        limits.max_insns_per_function,
+        limits.max_total_insns,
+    );
+    let path = dir.join(key);
+    if use_cache {
+        if let Some(an) = std::fs::read(&path)
+            .ok()
+            .and_then(|b| Analysis::from_cache_bytes(&b))
+        {
+            return Ok(an);
+        }
+    }
+    let start = std::time::Instant::now();
+    let an = analysis::analyze(bin, data, dec, limits)?;
+    if start.elapsed() >= CACHE_AFTER && std::fs::create_dir_all(&dir).is_ok() {
+        // Write then rename, so a reader never sees half a file.
+        let tmp = dir.join(format!(
+            ".tmp-{}-{:x}",
+            std::process::id(),
+            start.elapsed().as_nanos()
+        ));
+        if std::fs::write(&tmp, an.to_cache_bytes()).is_ok() && std::fs::rename(&tmp, &path).is_ok()
+        {
+            prune_cache(&dir);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    Ok(an)
+}
+
+fn prune_cache(dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "bin"))
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            Some((m.modified().ok()?, m.len(), e.path()))
+        })
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.0)); // newest first
+    let mut total = 0u64;
+    for (i, (_, len, p)) in files.iter().enumerate() {
+        total = total.saturating_add(*len);
+        if i >= CACHE_KEEP || (i > 0 && total > CACHE_KEEP_BYTES) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 fn load_project(args: &Args, data: &[u8]) -> Result<Project, String> {

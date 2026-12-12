@@ -231,7 +231,7 @@ pub fn request(input: &Input) -> Result<String, String> {
         let covered = named_data
             .range(..=a)
             .next_back()
-            .is_some_and(|(&s, &n)| a < s + n);
+            .is_some_and(|(&s, &n)| a < s.saturating_add(n));
         if covered {
             continue;
         }
@@ -243,10 +243,10 @@ pub fn request(input: &Input) -> Result<String, String> {
                 continue;
             }
         }
-        let sec_end = sec.addr + sec.vsize.max(sec.size);
+        let sec_end = sec.addr.saturating_add(sec.vsize.max(sec.size));
         let next = refs.get(k + 1).map_or(u64::MAX, |r| r.0);
         let next_sym = named_data
-            .range(a + 1..)
+            .range(a.saturating_add(1)..)
             .next()
             .map_or(u64::MAX, |(&s, _)| s);
         let size = next.min(next_sym).min(sec_end).min(a + 0x1000) - a;
@@ -287,7 +287,10 @@ pub fn request(input: &Input) -> Result<String, String> {
             continue;
         };
         let in_ro = bin.sections.iter().any(|s| {
-            !s.writable && !s.executable && addr >= s.addr && addr < s.addr + s.vsize.max(s.size)
+            !s.writable
+                && !s.executable
+                && addr >= s.addr
+                && addr < s.addr.saturating_add(s.vsize.max(s.size))
         });
         if !in_ro {
             continue;
@@ -388,8 +391,7 @@ pub fn decompile(engine: &Engine, input: &Input, timeout: Duration) -> Result<Re
             break st;
         }
         if start.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::proc::kill_tree(&mut child);
             let _ = std::fs::remove_dir_all(&work);
             return Err(format!(
                 "the built-in decompiler timed out after {}s (raise it with --timeout)",

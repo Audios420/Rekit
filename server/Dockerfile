@@ -15,7 +15,7 @@ ARG PYCDC_REF=master
 FROM rust:${RUST_VERSION}-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends g++ make cmake git && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY src src
 COPY web web
 COPY engine engine

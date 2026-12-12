@@ -177,6 +177,9 @@ pub struct Analysis {
     pub total_insns: usize,
     pub warnings: Vec<String>,
     owner: HashMap<u64, u64>,
+    /// Address -> name of the first symbol there, so `name_of` doesn't scan
+    /// every symbol for every instruction.
+    symbol_names: HashMap<u64, String>,
 }
 
 /// Imports that never return, so code after a call to them is not followed.
@@ -228,10 +231,18 @@ impl Analysis {
         if let Some(&i) = self.import_slots.get(&addr) {
             return Some(bin.imports[i].display_name());
         }
-        bin.symbols
-            .iter()
-            .find(|s| s.addr == addr)
-            .map(|s| s.name.clone())
+        if let Some(n) = self.symbol_names.get(&addr) {
+            return Some(n.clone());
+        }
+        // Symbols added after analysis (rare): fall back to a scan.
+        if self.symbol_names.is_empty() && !bin.symbols.is_empty() {
+            return bin
+                .symbols
+                .iter()
+                .find(|s| s.addr == addr)
+                .map(|s| s.name.clone());
+        }
+        None
     }
 
     pub fn function_named(&self, name: &str) -> Option<&Function> {
@@ -820,13 +831,15 @@ impl Engine<'_> {
     fn finish_names(&mut self) {
         let pe = self.bin.format == crate::binary::Format::Pe;
         let main = self.main_candidate;
+        let index = self.bin.symbol_index();
+        for s in &self.bin.symbols {
+            self.a
+                .symbol_names
+                .entry(s.addr)
+                .or_insert_with(|| s.name.clone());
+        }
         for f in self.a.functions.values_mut() {
-            if let Some(s) = self
-                .bin
-                .symbols
-                .iter()
-                .find(|s| s.addr == f.addr && s.is_function)
-            {
+            if let Some(s) = index.at(f.addr, true).map(|i| &self.bin.symbols[i]) {
                 f.name = s.name.clone();
             } else if let Some(idx) = f.thunk_of {
                 let n = self.bin.imports[idx].display_name();
@@ -1018,4 +1031,287 @@ fn build_blocks(
         blocks.push(b);
     }
     blocks
+}
+
+// ------------------------------------------------------------------ on-disk cache
+
+/// Bump when the analysis or this encoding changes, so old cache files are
+/// ignored rather than misread.
+const CACHE_MAGIC: &[u8; 8] = b"RKAN\x00\x00\x00\x02";
+
+impl Analysis {
+    /// Encode for the on-disk cache (see `to_cache_bytes` / `from_cache_bytes`).
+    /// `labels` are left out on purpose: they come from FILE.rekit.json and
+    /// are applied after loading.
+    pub fn to_cache_bytes(&self) -> Vec<u8> {
+        let mut w = CacheWriter(Vec::with_capacity(1 << 16));
+        w.0.extend_from_slice(CACHE_MAGIC);
+        w.n(self.functions.len());
+        for f in self.functions.values() {
+            w.u(f.addr);
+            w.s(&f.name);
+            w.b(f.source as u8);
+            w.u(f.end);
+            w.n(f.insn_count);
+            w.n(f.calls.len());
+            for &c in &f.calls {
+                w.u(c);
+            }
+            w.n(f.import_calls.len());
+            for c in &f.import_calls {
+                w.s(c);
+            }
+            w.u(f.thunk_of.map_or(u64::MAX, |t| t as u64));
+            w.n(f.blocks.len());
+            for b in &f.blocks {
+                w.u(b.start);
+                w.u(b.end);
+                w.n(b.insn_count);
+                w.n(b.succs.len());
+                for &s in &b.succs {
+                    w.u(s);
+                }
+                w.b(b.exit as u8);
+            }
+            w.b(f.may_return as u8);
+        }
+        // Addresses near each other: store the differences (small varints).
+        w.n(self.xrefs.len());
+        let mut prev = 0u64;
+        for x in &self.xrefs {
+            w.i(x.from.wrapping_sub(prev));
+            w.i(x.func.wrapping_sub(x.from));
+            w.i(x.to.wrapping_sub(x.from));
+            w.b(x.kind as u8);
+            prev = x.from;
+        }
+        w.n(self.import_slots.len());
+        for (&k, &v) in &self.import_slots {
+            w.u(k);
+            w.n(v);
+        }
+        w.n(self.jump_tables.len());
+        for j in &self.jump_tables {
+            w.u(j.jump);
+            w.u(j.table);
+            w.n(j.targets.len());
+            for &t in &j.targets {
+                w.u(t);
+            }
+        }
+        w.n(self.total_insns);
+        w.n(self.warnings.len());
+        for s in &self.warnings {
+            w.s(s);
+        }
+        // One entry per instruction: sorted, as (gap, owner change) varints.
+        let mut owner: Vec<(u64, u64)> = self.owner.iter().map(|(&k, &v)| (k, v)).collect();
+        owner.sort_unstable();
+        w.n(owner.len());
+        let (mut pk, mut pv) = (0u64, 0u64);
+        for (k, v) in owner {
+            w.u(k.wrapping_sub(pk));
+            w.i(v.wrapping_sub(pv));
+            (pk, pv) = (k, v);
+        }
+        w.n(self.symbol_names.len());
+        for (&k, v) in &self.symbol_names {
+            w.u(k);
+            w.s(v);
+        }
+        w.0
+    }
+
+    /// Decode a cache file. None if it's from another version or damaged;
+    /// the caller then analyzes again.
+    pub fn from_cache_bytes(data: &[u8]) -> Option<Analysis> {
+        let mut r = CacheReader { d: data, at: 0 };
+        if r.take(8)? != CACHE_MAGIC {
+            return None;
+        }
+        let mut a = Analysis::default();
+        for _ in 0..r.count()? {
+            let addr = r.u()?;
+            let name = r.s()?;
+            let source = match r.b()? {
+                0 => Source::Symbol,
+                1 => Source::Entry,
+                2 => Source::Unwind,
+                3 => Source::Call,
+                4 => Source::Pointer,
+                5 => Source::Prologue,
+                _ => return None,
+            };
+            let end = r.u()?;
+            let insn_count = r.n()?;
+            let calls = (0..r.count()?).map(|_| r.u()).collect::<Option<Vec<_>>>()?;
+            let import_calls = (0..r.count()?).map(|_| r.s()).collect::<Option<Vec<_>>>()?;
+            let thunk_of = match r.u()? {
+                u64::MAX => None,
+                t => Some(usize::try_from(t).ok()?),
+            };
+            let mut blocks = Vec::new();
+            for _ in 0..r.count()? {
+                let start = r.u()?;
+                let end = r.u()?;
+                let insn_count = r.n()?;
+                let succs = (0..r.count()?).map(|_| r.u()).collect::<Option<Vec<_>>>()?;
+                let exit = match r.b()? {
+                    0 => BlockExit::FallThrough,
+                    1 => BlockExit::Jump,
+                    2 => BlockExit::CondJump,
+                    3 => BlockExit::Switch,
+                    4 => BlockExit::Return,
+                    5 => BlockExit::Leave,
+                    _ => return None,
+                };
+                blocks.push(Block {
+                    start,
+                    end,
+                    insn_count,
+                    succs,
+                    exit,
+                });
+            }
+            let may_return = r.b()? != 0;
+            a.functions.insert(
+                addr,
+                Function {
+                    addr,
+                    name,
+                    source,
+                    end,
+                    insn_count,
+                    calls,
+                    import_calls,
+                    thunk_of,
+                    blocks,
+                    may_return,
+                },
+            );
+        }
+        let mut prev = 0u64;
+        for _ in 0..r.count()? {
+            let from = prev.wrapping_add(r.i()?);
+            let func = from.wrapping_add(r.i()?);
+            let to = from.wrapping_add(r.i()?);
+            prev = from;
+            let kind = match r.b()? {
+                0 => RefKind::Call,
+                1 => RefKind::TailCall,
+                2 => RefKind::ImportCall,
+                3 => RefKind::ImportJump,
+                4 => RefKind::Data,
+                5 => RefKind::Address,
+                _ => return None,
+            };
+            a.xrefs.push(XRef {
+                from,
+                func,
+                to,
+                kind,
+            });
+        }
+        for _ in 0..r.count()? {
+            let k = r.u()?;
+            a.import_slots.insert(k, r.n()?);
+        }
+        for _ in 0..r.count()? {
+            let (jump, table) = (r.u()?, r.u()?);
+            let targets = (0..r.count()?).map(|_| r.u()).collect::<Option<Vec<_>>>()?;
+            a.jump_tables.push(JumpTable {
+                jump,
+                table,
+                targets,
+            });
+        }
+        a.total_insns = r.n()?;
+        a.warnings = (0..r.count()?).map(|_| r.s()).collect::<Option<Vec<_>>>()?;
+        let (mut pk, mut pv) = (0u64, 0u64);
+        let n = r.count()?;
+        a.owner.reserve(n);
+        for _ in 0..n {
+            pk = pk.wrapping_add(r.u()?);
+            pv = pv.wrapping_add(r.i()?);
+            a.owner.insert(pk, pv);
+        }
+        for _ in 0..r.count()? {
+            let k = r.u()?;
+            a.symbol_names.insert(k, r.s()?);
+        }
+        (r.at == data.len()).then_some(a)
+    }
+}
+
+struct CacheWriter(Vec<u8>);
+
+impl CacheWriter {
+    /// LEB128 varint.
+    fn u(&mut self, mut v: u64) {
+        while v >= 0x80 {
+            self.0.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        self.0.push(v as u8);
+    }
+    /// A difference that may be negative (wrapping), zigzag-encoded.
+    fn i(&mut self, v: u64) {
+        let v = v as i64;
+        self.u(((v << 1) ^ (v >> 63)) as u64);
+    }
+    fn n(&mut self, v: usize) {
+        self.u(v as u64);
+    }
+    fn b(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn s(&mut self, v: &str) {
+        self.n(v.len());
+        self.0.extend_from_slice(v.as_bytes());
+    }
+}
+
+struct CacheReader<'a> {
+    d: &'a [u8],
+    at: usize,
+}
+
+impl CacheReader<'_> {
+    fn take(&mut self, n: usize) -> Option<&[u8]> {
+        let end = self.at.checked_add(n)?;
+        let s = self.d.get(self.at..end)?;
+        self.at = end;
+        Some(s)
+    }
+    fn u(&mut self) -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.b()?;
+            v |= u64::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                return Some(v);
+            }
+        }
+        None
+    }
+    fn i(&mut self) -> Option<u64> {
+        let z = self.u()?;
+        Some(((z >> 1) as i64 ^ -((z & 1) as i64)) as u64)
+    }
+    fn n(&mut self) -> Option<usize> {
+        usize::try_from(self.u()?).ok()
+    }
+    /// A length that must fit in what's left (so a damaged file can't ask
+    /// for a huge allocation or loop for long).
+    fn count(&mut self) -> Option<usize> {
+        let n = self.n()?;
+        (n <= self.d.len() - self.at).then_some(n)
+    }
+    fn b(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn s(&mut self) -> Option<String> {
+        let n = self.count()?;
+        String::from_utf8(self.take(n)?.to_vec()).ok()
+    }
 }

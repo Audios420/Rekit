@@ -4,7 +4,7 @@
 //! inspection are read: COFF header, optional header, section table, import
 //! and export directories, and the CLR header (to spot .NET assemblies).
 
-use super::{Arch, Binary, Format, FuncHint, Import, ParseError, Section, Symbol};
+use super::{Arch, Binary, Format, FuncHint, Import, ParseError, Section, Symbol, MAX_IMPORTS};
 use crate::reader::{Endian, Reader};
 
 const MAX_SECTIONS: u16 = 96; // the loader's own limit
@@ -125,7 +125,12 @@ pub fn parse(data: &[u8]) -> Result<Binary, ParseError> {
     let n_dirs = r.u32(n_dirs_off)?.min(16) as usize;
 
     if entry_rva != 0 {
-        b.entry = Some(b.image_base + entry_rva);
+        match b.image_base.checked_add(entry_rva) {
+            Some(e) => b.entry = Some(e),
+            None => b
+                .warnings
+                .push("entry point overflows the address space; ignored".into()),
+        }
     }
     match subsystem {
         2 => b.notes.push("GUI subsystem (windowed app)".into()),
@@ -169,7 +174,7 @@ pub fn parse(data: &[u8]) -> Result<Binary, ParseError> {
         }
         b.sections.push(Section {
             name,
-            addr: b.image_base + va,
+            addr: b.image_base.wrapping_add(va),
             vsize,
             offset: raw_ptr,
             size: raw_size.min(b.file_size.saturating_sub(raw_ptr)),
@@ -228,6 +233,10 @@ fn parse_imports(ctx: &Ctx, dir_rva: u64, wide: bool, b: &mut Binary) -> Result<
     let thunk_size = if wide { 8 } else { 4 };
     let ordinal_flag = if wide { 1u64 << 63 } else { 1u64 << 31 };
 
+    // Descriptors can all point at the same thunk table, which would turn a
+    // small file into hundreds of millions of imports: read each table once,
+    // and stop at MAX_IMPORTS in total.
+    let mut tables_seen = std::collections::HashSet::new();
     for _ in 0..MAX_IMPORT_DLLS {
         let r = &ctx.r;
         let original_first_thunk = u64::from(r.u32(desc).map_err(|e| e.to_string())?);
@@ -245,8 +254,14 @@ fn parse_imports(ctx: &Ctx, dir_rva: u64, wide: bool, b: &mut Binary) -> Result<
         } else {
             first_thunk
         };
-        if let Some(mut t) = ctx.rva_to_offset(table) {
+        let first_read = tables_seen.insert(table);
+        if let Some(mut t) = ctx.rva_to_offset(table).filter(|_| first_read) {
             for idx in 0..MAX_THUNKS_PER_DLL as u64 {
+                if b.imports.len() >= MAX_IMPORTS {
+                    return Err(format!(
+                        "more than {MAX_IMPORTS} imports; the rest were skipped"
+                    ));
+                }
                 let Ok(v) = r.word(t, wide) else { break };
                 if v == 0 {
                     break;
@@ -259,8 +274,11 @@ fn parse_imports(ctx: &Ctx, dir_rva: u64, wide: bool, b: &mut Binary) -> Result<
                         .unwrap_or_else(|| "<bad name>".into())
                 };
                 // The IAT slot the loader patches; code does `call [slot]`.
-                let slot =
-                    (first_thunk != 0).then(|| b.image_base + first_thunk + idx * thunk_size);
+                let slot = (first_thunk != 0).then(|| {
+                    b.image_base
+                        .wrapping_add(first_thunk)
+                        .wrapping_add(idx * thunk_size)
+                });
                 b.imports.push(Import {
                     library: library.clone(),
                     name,
@@ -291,8 +309,8 @@ fn parse_pdata(ctx: &Ctx, (rva, size): (u64, u64), b: &mut Binary) {
             continue;
         }
         b.func_hints.push(FuncHint {
-            addr: b.image_base + u64::from(begin),
-            end: Some(b.image_base + u64::from(end)),
+            addr: b.image_base.wrapping_add(u64::from(begin)),
+            end: Some(b.image_base.wrapping_add(u64::from(end))),
             source: "pdata",
         });
     }
@@ -457,7 +475,7 @@ fn parse_exports(ctx: &Ctx, dir_rva: u64, b: &mut Binary) -> Result<(), String> 
             .unwrap_or_else(|| format!("ordinal_{ord}"));
         b.symbols.push(Symbol {
             name,
-            addr: b.image_base + func_rva,
+            addr: b.image_base.wrapping_add(func_rva),
             size: 0,
             is_function: true,
         });

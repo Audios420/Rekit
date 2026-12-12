@@ -306,6 +306,39 @@ pub fn blank_noncode(src: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+/// Replace the name `from` with `to` wherever it appears as a whole name in
+/// code: not inside a longer identifier (`foo` in `foobar`), not as part of a
+/// longer `A::B` path, and not inside comments or string literals.
+pub fn replace_name(code: &str, from: &str, to: &str) -> String {
+    if from.is_empty() {
+        return code.to_string();
+    }
+    let blank = blank_noncode(code);
+    if blank.len() != code.len() {
+        return code.to_string();
+    }
+    let joins = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b':';
+    let b = blank.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut last = 0;
+    let mut from_i = 0;
+    while let Some(pos) = blank[from_i..].find(from).map(|p| p + from_i) {
+        let end = pos + from.len();
+        let before_ok = pos == 0 || !joins(b[pos - 1]);
+        let after_ok = end >= b.len() || !joins(b[end]);
+        if before_ok && after_ok && code.is_char_boundary(pos) && code.is_char_boundary(end) {
+            out.push_str(&code[last..pos]);
+            out.push_str(to);
+            last = end;
+            from_i = end;
+        } else {
+            from_i = pos + blank[pos..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    out.push_str(&code[last..]);
+    out
+}
+
 /// Identifiers in C source (outside comments and literals), with whether a `(` follows.
 pub fn identifiers(src: &str) -> Vec<(String, bool)> {
     let code = blank_noncode(src);
@@ -962,8 +995,12 @@ pub fn write_native_project(
         dir: dir.to_path_buf(),
         ..Default::default()
     };
-    // Name -> C identifier, for names that aren't valid C as they stand.
+    // Name -> C identifier, for names that aren't valid C as they stand. Only
+    // the first function with a name is renamed everywhere; a later function
+    // with the same name gets `<ident>_<addr>` in its own body only (callers
+    // can't be told apart by name, so they keep pointing at the first).
     let mut renames: BTreeMap<String, String> = BTreeMap::new();
+    let mut own_rename: HashMap<u64, (String, String)> = HashMap::new();
     let mut seen_idents: HashSet<String> = HashSet::new();
     let mut bodies: Vec<(u64, String, String)> = Vec::new(); // (addr, c name, code)
     let mut protos: Vec<String> = Vec::new();
@@ -993,9 +1030,9 @@ pub fn write_native_project(
         if !seen_idents.insert(ident.clone()) {
             ident = format!("{ident}_{:x}", f.addr);
             seen_idents.insert(ident.clone());
-        }
-        if ident != name {
-            renames.insert(name.clone(), ident.clone());
+            own_rename.insert(f.addr, (name.clone(), ident.clone()));
+        } else if ident != name {
+            renames.entry(name.clone()).or_insert_with(|| ident.clone());
         }
         if import_names.contains(&name) {
             // A known function: its real declaration (C library ones come from
@@ -1015,21 +1052,29 @@ pub fn write_native_project(
         bodies.push((f.addr, ident, code.clone()));
     }
 
-    // Apply renames inside code (longest names first so A::B::C beats A::B).
+    // Apply renames inside code: whole names only, outside comments and
+    // string literals, longest names first so A::B::C beats A::B.
     let mut order: Vec<(&String, &String)> = renames.iter().collect();
     order.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
-    let fix = |code: &str| {
+    let fix_at = |code: &str, own: Option<&(String, String)>| {
         let mut c = code.to_string();
+        if let Some((from, to)) = own {
+            c = replace_name(&c, from, to);
+        }
         for (from, to) in &order {
-            c = c.replace(from.as_str(), to);
+            if own.is_some_and(|(o, _)| o == *from) {
+                continue;
+            }
+            c = replace_name(&c, from, to);
         }
         c
     };
+    let fix = |code: &str| fix_at(code, None);
 
     let mut globals: BTreeSet<String> = BTreeSet::new();
     let defined: HashSet<String> = bodies.iter().map(|b| b.1.clone()).collect();
     for (addr, ident, code) in &mut bodies {
-        *code = fix(code);
+        *code = fix_at(code, own_rename.get(addr));
         if let Some(p) = prototype(code) {
             if ident.starts_with("original_") && layout.entry.is_none() {
                 layout.entry = Some((ident.clone(), p.clone()));

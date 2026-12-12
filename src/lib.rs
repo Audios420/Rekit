@@ -27,6 +27,7 @@ pub mod inflate;
 pub mod json;
 pub mod marshal;
 pub mod mcp;
+pub mod proc;
 pub mod project;
 pub mod reader;
 pub mod recover;

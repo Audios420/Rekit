@@ -839,8 +839,7 @@ pub fn run(cmd: &mut Command, timeout: Duration, max_out: usize) -> Result<Ran, 
             break Some(s);
         }
         if start.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::proc::kill_tree(&mut child);
             break None;
         }
         std::thread::sleep(Duration::from_millis(20));
