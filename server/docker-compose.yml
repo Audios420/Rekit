@@ -1,0 +1,44 @@
+# rekit on a VPS: the rekit web window behind Caddy, which gets and renews a
+# free HTTPS certificate for your domain. See README.md in this folder.
+#
+#   cp .env.example .env      then put your domain and a password in .env
+#   docker compose up -d --build
+
+services:
+  rekit:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    image: rekit-web:local
+    restart: unless-stopped
+    environment:
+      REKIT_PASSWORD: ${REKIT_PASSWORD:?put REKIT_PASSWORD in .env}
+      REKIT_MAX_UPLOAD_MB: ${REKIT_MAX_UPLOAD_MB:-2048}
+      REKIT_MAX_JOBS: ${REKIT_MAX_JOBS:-2}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes:
+      - rekit-data:/data
+    # Not published to the internet: only Caddy reaches it.
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - rekit
+    environment:
+      REKIT_DOMAIN: ${REKIT_DOMAIN:?put REKIT_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  rekit-data:
+  caddy-data:
+  caddy-config:

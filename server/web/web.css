@@ -1,0 +1,9 @@
+/* rekit in a browser (server/): the few things the desktop window doesn't have. */
+.web-signout { margin-left: 4px; padding: 4px 10px; font-size: 12px; }
+.web-upload { position: fixed; left: 50%; bottom: 48px; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 10px;
+  background: var(--panel); border: 1px solid var(--line-2); border-radius: 10px; padding: 10px 14px; box-shadow: 0 8px 30px rgba(0,0,0,.5); max-width: 90vw; }
+.web-upload[hidden] { display: none; }
+.web-card { max-width: 380px; }
+.web-card .dialog-body { gap: 12px; padding: 22px; }
+.login-wrap { align-items: center; }
+.login-wrap .brand { display: flex; align-items: center; gap: 8px; font-size: 16px; }

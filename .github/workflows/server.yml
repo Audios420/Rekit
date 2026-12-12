@@ -1,0 +1,40 @@
+# Tests the web version (server/) and checks its Docker image builds.
+name: server
+
+on:
+  push:
+    branches: [main]
+    paths: ['server/**', 'desktop/ui/**', 'desktop/src/ai_core.rs', 'src/**', 'engine/**', '.github/workflows/server.yml']
+  pull_request:
+    paths: ['server/**', 'desktop/ui/**', 'desktop/src/ai_core.rs', 'src/**', 'engine/**', '.github/workflows/server.yml']
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test rekit-web
+        run: cargo test --release --manifest-path server/Cargo.toml
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -f server/Dockerfile -t rekit-web:ci .
+      - name: Smoke test (sign-in page, password, tools found)
+        run: |
+          docker run -d --name rw -e REKIT_PASSWORD=ci-password-123 -e REKIT_INSECURE_COOKIE=1 -p 8080:8080 rekit-web:ci
+          sleep 3
+          curl -fsS http://localhost:8080/login | grep -q login.js
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/)" = 303
+          curl -fsS -c jar -H 'X-Rekit: 1' -H 'Content-Type: application/json' -d '{"password":"ci-password-123"}' http://localhost:8080/api/login
+          curl -fsS -b jar -H 'X-Rekit: 1' -H 'Content-Type: application/json' -d '{}' http://localhost:8080/api/invoke/find_tools | tee tools.json
+          grep -q '"engine":true' tools.json
+          grep -q '"ilspy":"' tools.json
+          docker exec rw rekit version
+          docker exec rw java -version
+          docker exec rw /opt/rekit/tools/pycdc --help || true
+          docker logs rw

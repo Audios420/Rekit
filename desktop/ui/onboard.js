@@ -127,7 +127,7 @@ function fillUpdateSettings() {
 // part isn't on screen show their card in the middle instead.
 const TOUR = {
   start: [
-    { at: 'drop', title: 'Open a program', body: 'Drop an .exe, .dll or Linux program here, or click to pick one. rekit works on your computer only: nothing is uploaded.' },
+    { at: 'drop', title: 'Open a program', body: 'Drop an .exe, .dll or Linux program here, or click to pick one. ' + (window.REKIT_WEB ? 'It goes only to your own rekit server, where rekit works on it.' : 'rekit works on your computer only: nothing is uploaded.') },
     { at: 'tools', title: 'What can decompile it', body: 'These cards show what rekit found. Native x86 and x64 code decompiles out of the box. .NET and Unity programs need ilspycmd for their C#.' },
     { at: 'automatic', title: 'Many files at once', body: 'Automatic takes a pile of files and writes a report, and a source project if you want one, for each.' },
     { at: 'goto', title: 'Go anywhere', body: 'Ctrl K jumps to an address, a function name or a string. Once you open a file, a few more tips show you around the workspace.' },
