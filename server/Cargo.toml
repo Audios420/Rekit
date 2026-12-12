@@ -1,0 +1,30 @@
+[package]
+name = "rekit-web"
+version = "0.9.0"
+edition = "2021"
+description = "rekit on a server: the rekit window's screens in a web browser, behind a password"
+license = "MIT"
+
+# Its own workspace, like desktop/ and engine/: the rekit CLI keeps zero dependencies.
+[workspace]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "process", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+# Explain: HTTPS to the Anthropic API (the request itself is shared with the window: desktop/src/ai_core.rs).
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+strip = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

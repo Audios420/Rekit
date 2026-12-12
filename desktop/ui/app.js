@@ -7,7 +7,8 @@ const invoke = (cmd, args) => (T ? T.core.invoke(cmd, args) : window.REKIT_MOCK.
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const sep = navigator.userAgent.includes('Windows') ? '\\' : '/';
+// The web version (server/) runs rekit on a Linux server, whatever the browser's computer.
+const sep = window.REKIT_WEB ? '/' : navigator.userAgent.includes('Windows') ? '\\' : '/';
 const baseName = (p) => p.split(/[\\/]/).pop();
 const stemOf = (p) => baseName(p).replace(/\.[^.]+$/, '');
 const shortAddr = (a) => a.replace(/^0x/, '').slice(-8);
@@ -1153,7 +1154,7 @@ function renderAuto() {
   $('#auto-steps').innerHTML = STEPS.map(([id, label, hint]) => `<label class="step"><input type="checkbox" data-step="${id}" ${A.on.has(id) ? 'checked' : ''} ${A.running ? 'disabled' : ''}><span><b>${label}</b><span class="muted small">${hint}</span></span></label>`).join('');
   $$('[data-step]').forEach((c) => { c.onchange = () => { c.checked ? A.on.add(c.dataset.step) : A.on.delete(c.dataset.step); store.set('autoSteps', [...A.on]); }; });
   const done = A.files.filter((f) => ['done', 'failed', 'stopped'].includes(f.status)).length;
-  $('#auto-foot').textContent = A.running ? `${done} of ${A.files.length} done` : A.dir ? `Results in ${A.dir}` : `Runs on this computer. Results go to ${tools?.runs || 'Documents\\rekit\\runs'}.`;
+  $('#auto-foot').textContent = A.running ? `${done} of ${A.files.length} done` : A.dir ? `Results in ${A.dir}` : `Runs on ${window.REKIT_WEB ? 'your rekit server' : 'this computer'}. Results go to ${tools?.runs || 'Documents\\rekit\\runs'}.`;
   $('#auto-run').textContent = A.running ? 'Stop' : 'Start';
   $('#auto-run').disabled = !A.running && !A.files.length;
   $('#auto-open').hidden = !A.dir || A.running;

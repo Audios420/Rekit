@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Sign in · rekit</title>
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="web.css">
+</head>
+<body>
+<div class="overlay login-wrap">
+  <form class="dialog web-card" id="login" autocomplete="on">
+    <div class="dialog-body column">
+      <div class="brand">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#4c9dff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7l4-3 4 3 4-3 4 3v10l-4 3-4-3-4 3-4-3z"/><path d="M12 7v10"/></svg>
+        <span class="brand-name">rekit</span>
+      </div>
+      <input type="text" name="username" value="rekit" autocomplete="username" hidden>
+      <label class="field">Password
+        <input id="password" name="password" type="password" class="mono" autocomplete="current-password" required autofocus>
+      </label>
+      <button class="primary" type="submit" id="go">Sign in</button>
+      <p class="small bad" id="msg" role="alert"></p>
+    </div>
+  </form>
+</div>
+<script src="login.js"></script>
+</body>
+</html>

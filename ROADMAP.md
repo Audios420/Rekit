@@ -103,6 +103,13 @@
 - [x] Structured JSON answers, refusal fallback, plain-English errors (bad key, rate limit, busy, offline)
 - [ ] Next: explain a whole call chain; MCP prompt "explain this function" for AI clients
 
+## v0.10: rekit on a server (website)
+- [x] `rekit-web` (server/): the desktop window's screens in a browser, over an HTTP API that runs rekit's own commands
+- [x] Password sign-in (session cookie, lockout after 5 wrong tries), only files in the data folder, key kept on the server
+- [x] Uploads (file picker and drag-and-drop), folders download as .zip, live progress streamed to the log
+- [x] Docker image with the built-in decompiler, ILSpy, Vineflower, pycdc, UPX; Caddy for automatic HTTPS
+- [ ] Next: a file manager page (see and delete uploads and results); more than one user
+
 ## Later
 - [ ] Code-sign the Windows build (removes the SmartScreen warning)
 - [ ] Mach-O parsing (headers, segments, symbols, dyld imports)

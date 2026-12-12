@@ -11,6 +11,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai;
+mod ai_core;
 
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};

@@ -1,0 +1,255 @@
+// rekit in a web browser: stands in for the desktop app's Rust side
+// (window.__TAURI__), so the window's screens (app.js) run unchanged.
+//   invoke(cmd)      -> POST /api/invoke/<cmd> on the rekit-web server
+//   rekit_stream     -> the same, read line by line as rekit prints progress
+//   dialog.open      -> pick files and upload them (or make a new output folder)
+//   drag and drop    -> files dropped on the page are uploaded the same way
+//   open_folder      -> downloads the folder as a .zip
+'use strict';
+
+(() => {
+  window.REKIT_WEB = true;
+  const HDR = { 'Content-Type': 'application/json', 'X-Rekit': '1' };
+  const listeners = new Map(); // event name -> [callback]
+  const emit = (name, payload) => (listeners.get(name) || []).forEach((cb) => { try { cb({ payload }); } catch (e) { console.error(e); } });
+  const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  function signedOut() {
+    if (document.getElementById('web-signedout')) return;
+    const d = document.createElement('div');
+    d.id = 'web-signedout';
+    d.className = 'overlay';
+    d.innerHTML = '<div class="dialog web-card"><div class="dialog-body column"><b>You were signed out.</b><span class="muted small">Your files are still on the server.</span><button class="primary" id="web-signin">Sign in again</button></div></div>';
+    document.body.appendChild(d);
+    document.getElementById('web-signin').onclick = () => { location.href = '/login'; };
+  }
+
+  async function errorText(r) {
+    if (r.status === 401) signedOut();
+    try { const j = await r.json(); return j.error || `HTTP ${r.status}`; } catch { return `HTTP ${r.status}`; }
+  }
+
+  async function call(cmd, args) {
+    let r;
+    try {
+      r = await fetch(`/api/invoke/${encodeURIComponent(cmd)}`, { method: 'POST', headers: HDR, body: JSON.stringify(args ?? {}), credentials: 'same-origin' });
+    } catch (e) {
+      throw `Couldn't reach the rekit server (${e.message || e}).`;
+    }
+    if (!r.ok) throw await errorText(r);
+    return r.json();
+  }
+
+  // rekit's progress lines arrive as they're printed; the last line is the result.
+  async function stream(args) {
+    let r;
+    try {
+      r = await fetch('/api/invoke/rekit_stream', { method: 'POST', headers: HDR, body: JSON.stringify(args), credentials: 'same-origin' });
+    } catch (e) {
+      throw `Couldn't reach the rekit server (${e.message || e}).`;
+    }
+    if (!r.ok) throw await errorText(r);
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (value) buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const text = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (!text.trim()) continue;
+        let m;
+        try { m = JSON.parse(text); } catch { continue; }
+        if (m.result) return m.result;
+        if (typeof m.line === 'string') emit('rekit-line', { id: args.id, text: m.line });
+      }
+      if (done) break;
+    }
+    throw 'The connection to the server closed before rekit finished.';
+  }
+
+  function download(path) {
+    const a = document.createElement('a');
+    a.href = '/api/download?path=' + encodeURIComponent(path);
+    a.download = '';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  async function invoke(cmd, args) {
+    if (cmd === 'open_folder') { download(args.path); return null; }
+    if (cmd === 'open_release') { window.open(args.url, '_blank', 'noopener'); return null; }
+    if (cmd === 'rekit_stream') return stream(args);
+    return call(cmd, args);
+  }
+
+  // ---------------------------------------------------------- uploads
+  let box = null;
+  function progress(html) {
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'web-upload';
+      box.className = 'web-upload';
+      box.setAttribute('role', 'status');
+      document.body.appendChild(box);
+    }
+    box.hidden = !html;
+    if (html) box.innerHTML = html;
+  }
+
+  let current = null; // the upload in progress, for Cancel
+  function uploadOne(file, dir, n, total) {
+    return new Promise((resolve, reject) => {
+      const x = new XMLHttpRequest();
+      current = x;
+      const q = `name=${encodeURIComponent(file.name)}${dir ? `&dir=${encodeURIComponent(dir)}` : ''}`;
+      x.open('POST', '/api/upload?' + q);
+      x.setRequestHeader('X-Rekit', '1');
+      x.setRequestHeader('Content-Type', 'application/octet-stream');
+      const label = `${total > 1 ? `${n} of ${total}: ` : ''}${h(file.name)}`;
+      const show = (pct) => progress(`<span class="spinner"></span><span>Uploading <b class="mono">${label}</b> ${pct}%</span><button class="link" id="web-up-cancel">Cancel</button>`);
+      show(0);
+      document.getElementById('web-up-cancel').onclick = () => x.abort();
+      x.upload.onprogress = (e) => {
+        if (!e.lengthComputable) return;
+        const el = box.querySelector('span:nth-child(2)');
+        if (el) el.innerHTML = `Uploading <b class="mono">${label}</b> ${Math.floor((e.loaded / e.total) * 100)}%`;
+      };
+      x.onload = () => {
+        let j = {};
+        try { j = JSON.parse(x.responseText); } catch { /* not JSON */ }
+        if (x.status === 401) signedOut();
+        if (x.status >= 200 && x.status < 300 && j.path) resolve(j.path);
+        else reject(j.error || `Upload failed (HTTP ${x.status}).`);
+      };
+      x.onerror = () => reject('Upload failed: the server could not be reached.');
+      x.onabort = () => reject('cancelled');
+      x.send(file);
+    });
+  }
+
+  // Uploads files into one new folder on the server; returns their server paths.
+  async function upload(files) {
+    const paths = [];
+    let dir = '';
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const p = await uploadOne(files[i], dir, i + 1, files.length);
+        dir = p.slice(0, p.lastIndexOf('/'));
+        paths.push(p);
+      }
+    } catch (e) {
+      progress('');
+      if (e !== 'cancelled') { progress(`<span class="bad">${h(e)}</span><button class="link" id="web-up-close">OK</button>`); document.getElementById('web-up-close').onclick = () => progress(''); }
+      return paths.length ? paths : null;
+    } finally {
+      current = null;
+    }
+    progress('');
+    return paths;
+  }
+
+  function pickFiles(multiple) {
+    return new Promise((resolve) => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.multiple = !!multiple;
+      input.hidden = true;
+      document.body.appendChild(input);
+      let done = false;
+      const finish = async (files) => {
+        if (done) return;
+        done = true;
+        input.remove();
+        if (!files || !files.length) { resolve(null); return; }
+        const paths = await upload(Array.from(files));
+        resolve(paths && paths.length ? (multiple ? paths : paths[0]) : null);
+      };
+      input.addEventListener('change', () => finish(input.files));
+      input.addEventListener('cancel', () => finish(null));
+      input.click();
+    });
+  }
+
+  const dialog = {
+    async open(opts = {}) {
+      // "Where should it go?": a new folder on the server; the result is downloaded afterwards.
+      if (opts.directory) return call('new_out_dir', {});
+      return pickFiles(opts.multiple);
+    },
+  };
+
+  // ---------------------------------------------------------- drag and drop
+  const dropHandlers = [];
+  const dropEvent = (type, e, paths) => {
+    const r = window.devicePixelRatio || 1;
+    const payload = { type, paths, position: e ? { x: e.clientX * r, y: e.clientY * r } : null };
+    dropHandlers.forEach((cb) => cb({ payload }));
+  };
+  const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
+  let depth = 0;
+  window.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); depth++; dropEvent('enter', e); });
+  window.addEventListener('dragover', (e) => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; dropEvent('over', e); });
+  window.addEventListener('dragleave', (e) => { if (!hasFiles(e)) return; depth = Math.max(0, depth - 1); if (!depth) dropEvent('leave', e); });
+  window.addEventListener('drop', async (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    depth = 0;
+    const files = Array.from(e.dataTransfer.files || []).filter((f) => f.size > 0 || f.type);
+    dropEvent('leave', e);
+    if (!files.length || current) return;
+    const at = { clientX: e.clientX, clientY: e.clientY };
+    const paths = await upload(files);
+    if (paths && paths.length) dropEvent('drop', at, paths);
+  });
+
+  window.__TAURI__ = {
+    core: { invoke },
+    event: {
+      listen(name, cb) {
+        if (!listeners.has(name)) listeners.set(name, []);
+        listeners.get(name).push(cb);
+        return Promise.resolve(() => listeners.set(name, listeners.get(name).filter((c) => c !== cb)));
+      },
+    },
+    dialog,
+    webview: { getCurrentWebview: () => ({ onDragDropEvent(cb) { dropHandlers.push(cb); return Promise.resolve(() => {}); } }) },
+  };
+
+  // ---------------------------------------------------------- the page, for a server
+  document.addEventListener('DOMContentLoaded', () => {
+    document.body.classList.add('web');
+    // Tools are set up on the server (see server/README.md), not from the browser.
+    for (const id of ['set-ghidra', 'set-ilspy', 'set-updates']) {
+      const f = document.getElementById(id)?.closest('.field');
+      if (f) f.hidden = true;
+    }
+    const keyNote = Array.from(document.querySelectorAll('#settings p.muted.small')).find((p) => p.textContent.includes('Credential Manager'));
+    if (keyNote) keyNote.textContent = "Explain sends the function's decompiled code, disassembly and the names of its callers and callees to Anthropic, only when you click it. Your key is kept on your server, readable only by rekit, and is never sent back to the browser. Get a key at console.anthropic.com.";
+    const rename = (id, text) => { const b = document.getElementById(id); if (b) b.textContent = text; };
+    const foot = document.querySelector('.drops-foot');
+    if (foot) foot.textContent = 'Files go only to your own rekit server.';
+    rename('auto-open', 'Download results (.zip)');
+    rename('rec-open', 'Download source (.zip)');
+    // Sign out, at the right of the menu bar.
+    const bar = document.querySelector('.menubar');
+    if (bar) {
+      const b = document.createElement('button');
+      b.className = 'secondary web-signout';
+      b.textContent = 'Sign out';
+      b.title = 'Sign out of rekit on this browser';
+      b.onclick = async () => {
+        await fetch('/api/logout', { method: 'POST', headers: HDR, credentials: 'same-origin' }).catch(() => {});
+        location.href = '/login';
+      };
+      bar.appendChild(b);
+    }
+    // Toasts say "Open folder"; here that downloads it.
+    new MutationObserver(() => {
+      document.querySelectorAll('#toast .act').forEach((b) => { if (b.textContent === 'Open folder') b.textContent = 'Download .zip'; });
+    }).observe(document.getElementById('toast') || document.body, { childList: true, subtree: true });
+  });
+})();

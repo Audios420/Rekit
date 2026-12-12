@@ -1,0 +1,10 @@
+# Build context for server/Dockerfile: only the sources, not build output.
+.git
+target
+desktop/target
+desktop/gen
+engine/target
+server/target
+server/.env
+installer
+tests

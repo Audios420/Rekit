@@ -144,6 +144,14 @@ itself (format, sections, imports, strings, SHA-256), and nothing is uploaded.
 Function discovery and decompiling are marked "desktop" and are still run with
 the CLI or `rekit batch`.
 
+## On your own server (a website)
+
+`server/` runs the rekit window as a website on a Linux VPS: the same screens,
+in any browser, behind a password and HTTPS. Files are uploaded to your server
+and analyzed there; results download as .zip files. One Docker command sets up
+rekit, its decompiler, ILSpy, Vineflower and pycdc, with Caddy getting the HTTPS
+certificate for your domain. Step-by-step guide: [server/README.md](server/README.md).
+
 ## Batch mode
 
 Analyze a whole folder of files unattended, for example overnight from cron.
