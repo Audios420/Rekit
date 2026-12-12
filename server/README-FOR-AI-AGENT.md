@@ -171,7 +171,8 @@ Rekit updates itself from GitHub (`Audios420/Rekit`, branch `main`). `deploy.sh`
   or `update` into `server/updates/inbox/request` (the only host folder it can write;
   `updates/` itself is mounted read-only), and `rekit-update-request.path` starts
   `update.sh --requested`. The container never gets the Docker socket.
-- An update restarts Rekit, which signs everyone out (sessions are in memory).
+- An update restarts Rekit. Sign-ins survive it (stored hashed in the data volume); a run still
+  going at that moment is stopped and shows as interrupted under Runs on the site.
 
 By hand: `server/update.sh --check`, `server/update.sh --apply` (`--apply --force` rebuilds
 even when nothing changed). Status: `systemctl list-timers rekit-update.timer`,
@@ -187,7 +188,8 @@ even when nothing changed). Status: `systemctl list-timers rekit-update.timer`,
 | change password | edit `REKIT_PASSWORD` in `.env`, then `docker compose up -d` (signs everyone out) |
 | set Explain's Anthropic key | owner pastes it in Settings › AI on the site (preferred), or `ANTHROPIC_API_KEY=` in `.env` + `docker compose up -d` |
 | update Rekit now | `./update.sh --apply` (or Settings › Updates › Update now on the site) |
-| free disk (deletes uploads and results) | `docker compose exec rekit sh -c 'rm -rf /data/files/* /data/out/* /data/runs/*'` |
+| see / delete stored files | owner uses **Files** on the site; folders untouched for `REKIT_KEEP_DAYS` (default 30) are deleted automatically |
+| free all disk (deletes every upload and result) | `docker compose exec rekit sh -c 'rm -rf /data/files/* /data/out/* /data/runs/*'` |
 | reclaim build cache | `docker builder prune -f` |
 
 With `--no-caddy`, add `-f docker-compose.yml -f docker-compose.local.yml` (plus

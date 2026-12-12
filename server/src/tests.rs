@@ -6,26 +6,31 @@ use crate::run::check_args;
 use axum::body::to_bytes;
 use axum::extract::ConnectInfo;
 use axum::http::Request;
+use serde_json::json;
 use tower::ServiceExt;
 
 const PW: &str = "correct horse battery";
 
 fn app(dir: &Path) -> Shared {
+    app_with(dir, PathBuf::from("/bin/false"))
+}
+
+fn app_with(dir: &Path, rekit: PathBuf) -> Shared {
     for sub in ["files", "runs", "out", "home", "work", "tmp", "secrets"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
     Arc::new(App {
         cfg: Config {
             data: dir.canonicalize().unwrap(),
-            rekit: PathBuf::from("/bin/false"),
+            rekit,
             password: Some(PW.into()),
             secure_cookie: true,
             trust_proxy: false,
             max_upload: 1024,
         },
         sessions: auth::Sessions::default(),
-        runs: run::Runs::default(),
-        jobs: tokio::sync::Semaphore::new(2),
+        tasks: jobs::Jobs::default(),
+        jobs: Arc::new(tokio::sync::Semaphore::new(2)),
         index: web_index(),
     })
 }
@@ -229,5 +234,196 @@ fn report_only_in_runs() {
     assert!(files::write_report(&a, "/tmp/summary.md", "x").is_err());
     assert!(files::write_report(&a, &format!("{dir}/../../files/summary.md"), "x").is_err());
     assert!(files::new_run_dir(&a, "../x").is_err());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A stand-in for rekit: answers like it, slowly for decompile.
+#[cfg(unix)]
+fn fake_rekit(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join("fake-rekit");
+    std::fs::write(
+        &p,
+        r#"#!/bin/sh
+case "$1" in
+  info) echo '{"format":"ELF","arch":"x86-64","entry":"0x10","notes":[]}' ;;
+  functions) echo '[{"name":"main"},{"name":"sub_1"}]' ;;
+  strings) echo '[{"text":"hi"}]' ;;
+  imports) echo '[{"name":"puts","library":"libc.so.6"}]' ;;
+  export) mkdir -p "$4"; echo "decompiling 2 functions" >&2; echo '{"functions":2,"compile":2}' ;;
+  decompile) for i in 1 2 3 4 5 6 7 8; do echo "step $i" >&2; sleep 0.25; done; echo '{"ok":true}' ;;
+  *) echo '{}' ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+async fn invoke_json(a: &Shared, tok: &str, cmd: &str, body: Value) -> Value {
+    let (s, _, b) = send(a, req("POST", &format!("/api/invoke/{cmd}"), Some(tok), true, Body::from(body.to_string()))).await;
+    assert_eq!(s, StatusCode::OK, "{cmd}: {b}");
+    serde_json::from_str(&b).unwrap_or(Value::Null)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runs_keep_going_without_the_tab() {
+    let d = tmpdir("jobs");
+    let a = app_with(&d, fake_rekit(&d));
+    let tok = sign_in(&a).await;
+    let f = a.cfg.data.join("files/x/game.exe");
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    std::fs::write(&f, b"MZ").unwrap();
+    let fp = f.display().to_string();
+
+    // Start a streamed decompile, read only the first bit, then "close the tab".
+    let body = json!({ "id": 7, "args": ["decompile", fp, "--at", "main", "--json"] }).to_string();
+    let res = router(a.clone()).oneshot(req("POST", "/api/invoke/rekit_stream", Some(&tok), true, Body::from(body))).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    drop(res);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let list = invoke_json(&a, &tok, "jobs_list", json!({})).await;
+    let job = list[0].clone();
+    assert_eq!(job["state"], "running", "{list}");
+    assert_eq!(job["label"], "Decompiling main in game.exe");
+    let id = job["id"].as_u64().unwrap();
+    // It finishes on its own, with its whole log.
+    for _ in 0..40 {
+        if invoke_json(&a, &tok, "job_log", json!({ "id": id })).await["job"]["state"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let log = invoke_json(&a, &tok, "job_log", json!({ "id": id, "from": 0 })).await;
+    assert_eq!(log["job"]["state"], "done", "{log}");
+    assert_eq!(log["lines"].as_array().unwrap().len(), 8);
+    assert_eq!(log["result"]["stdout"].as_str().unwrap().trim(), r#"{"ok":true}"#);
+    // Only new lines when asked from the middle.
+    assert_eq!(invoke_json(&a, &tok, "job_log", json!({ "id": id, "from": 6 })).await["lines"].as_array().unwrap().len(), 2);
+
+    // Following a finished job replays it and ends with the result.
+    let (s, _, b) = send(&a, req("POST", "/api/invoke/job_follow", Some(&tok), true, Body::from(json!({ "id": id }).to_string()))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("\"line\":\"step 1\"") && b.contains("\"result\""), "{b}");
+
+    // Cancel, by the page's own run id.
+    let body = json!({ "id": 8, "args": ["decompile", fp, "--json"] }).to_string();
+    let res = router(a.clone()).oneshot(req("POST", "/api/invoke/rekit_stream", Some(&tok), true, Body::from(body))).await.unwrap();
+    drop(res);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let before = invoke_json(&a, &tok, "jobs_list", json!({})).await;
+    assert_eq!(invoke_json(&a, &tok, "rekit_cancel", json!({ "id": 8 })).await, json!(true), "{before}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(invoke_json(&a, &tok, "jobs_list", json!({})).await[0]["state"], "cancelled");
+
+    // The plain call for a long command is a job too, and gives the result.
+    let out = invoke_json(&a, &tok, "rekit", json!({ "args": ["export", fp, "--out", a.cfg.data.join("out/1/game-src").display().to_string(), "--json"] })).await;
+    assert_eq!(out["ok"], true, "{out}");
+    let list = invoke_json(&a, &tok, "jobs_list", json!({})).await;
+    assert!(list[0]["out"].as_str().unwrap().ends_with("/out/1/game-src"), "{list}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn automatic_runs_on_the_server() {
+    let d = tmpdir("auto");
+    let a = app_with(&d, fake_rekit(&d));
+    let tok = sign_in(&a).await;
+    let mut files = vec![];
+    for n in ["one.exe", "two.dll"] {
+        let f = a.cfg.data.join("files/y").join(n);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, b"MZ").unwrap();
+        files.push(f.display().to_string());
+    }
+    let r = invoke_json(&a, &tok, "auto_start", json!({ "files": files, "steps": ["info", "functions", "strings", "export", "report"], "native_args": ["--with", "builtin"] })).await;
+    let id = r["job"]["id"].as_u64().unwrap();
+    let dir = r["job"]["out"].as_str().unwrap().to_string();
+    for _ in 0..50 {
+        if invoke_json(&a, &tok, "job_log", json!({ "id": id })).await["job"]["state"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let log = invoke_json(&a, &tok, "job_log", json!({ "id": id })).await;
+    assert_eq!(log["job"]["state"], "done", "{log}");
+    assert_eq!(log["job"]["files"][0]["status"], "done");
+    assert_eq!(log["job"]["files"][0]["detail"], "ELF x86-64 native · 2 functions · 1 strings · 2 functions, 2 compile");
+    let md = std::fs::read_to_string(Path::new(&dir).join("summary.md")).unwrap();
+    assert!(md.contains("| one.exe | done:") && md.contains("**Functions:** 2 (1 with names)") && md.contains("from libc.so.6"), "{md}");
+    assert!(Path::new(&dir).join("two-src").is_dir());
+    // Files outside the data folder, or tool paths, are refused.
+    let (s, _, _) = send(&a, req("POST", "/api/invoke/auto_start", Some(&tok), true, Body::from(json!({ "files": ["/etc/passwd"], "steps": ["info"] }).to_string()))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = send(&a, req("POST", "/api/invoke/auto_start", Some(&tok), true, Body::from(json!({ "files": files, "steps": ["info"], "native_args": ["--ghidra", "/x"] }).to_string()))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[tokio::test]
+async fn files_page_lists_deletes_and_cleans() {
+    let d = tmpdir("storage");
+    let a = app(&d);
+    let tok = sign_in(&a).await;
+    let up = a.cfg.data.join("files/20261201-000000-aaaaaa");
+    std::fs::create_dir_all(&up).unwrap();
+    std::fs::write(up.join("game.exe"), vec![0u8; 1000]).unwrap();
+    std::fs::write(up.join("game.rekit.json"), b"{}").unwrap();
+    std::fs::create_dir_all(a.cfg.data.join("runs/r1")).unwrap();
+    let l = invoke_json(&a, &tok, "files_list", json!({})).await;
+    assert_eq!(l["items"].as_array().unwrap().len(), 2, "{l}");
+    let item = l["items"].as_array().unwrap().iter().find(|i| i["kind"] == "upload").unwrap().clone();
+    assert_eq!(item["entries"].as_array().unwrap().len(), 1, "notes file isn't listed on its own");
+    assert_eq!(item["size"], 1002);
+    // Only the folders on the page can be deleted.
+    for bad in ["/etc", "/tmp", &a.cfg.data.join("files").display().to_string(), &a.cfg.data.join("secrets").display().to_string(), &up.join("game.exe").display().to_string()] {
+        let (s, _, _) = send(&a, req("POST", "/api/invoke/files_delete", Some(&tok), true, Body::from(json!({ "path": bad }).to_string()))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    invoke_json(&a, &tok, "files_delete", json!({ "path": up.display().to_string() })).await;
+    assert!(!up.exists());
+    // Cleanup: nothing is old enough here; with 0 days nothing is ever deleted.
+    assert_eq!(storage::clean(&a), 0);
+    assert!(a.cfg.data.join("runs/r1").exists());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[tokio::test]
+async fn sign_in_survives_a_restart() {
+    let d = tmpdir("sessions");
+    let a = app(&d);
+    let data = a.cfg.data.clone();
+    let tok = {
+        let a2 = Arc::new(App {
+            cfg: Config { data: data.clone(), rekit: PathBuf::from("/bin/false"), password: Some(PW.into()), secure_cookie: true, trust_proxy: false, max_upload: 1024 },
+            sessions: auth::Sessions::load(&data, Some(PW)),
+            tasks: jobs::Jobs::default(),
+            jobs: Arc::new(tokio::sync::Semaphore::new(1)),
+            index: web_index(),
+        });
+        sign_in(&a2).await
+    };
+    let stored = std::fs::read_to_string(data.join("secrets/sessions.json")).unwrap();
+    assert!(!stored.contains(&tok), "only a hash of the cookie is stored");
+    let restarted = |pw: &str| {
+        Arc::new(App {
+            cfg: Config { data: data.clone(), rekit: PathBuf::from("/bin/false"), password: Some(pw.into()), secure_cookie: true, trust_proxy: false, max_upload: 1024 },
+            sessions: auth::Sessions::load(&data, Some(pw)),
+            tasks: jobs::Jobs::default(),
+            jobs: Arc::new(tokio::sync::Semaphore::new(1)),
+            index: web_index(),
+        })
+    };
+    let b = restarted(PW);
+    let (s, _, _) = send(&b, req("POST", "/api/invoke/app_info", Some(&tok), true, Body::from("{}"))).await;
+    assert_eq!(s, StatusCode::OK, "still signed in after a restart");
+    // A new password signs everyone out.
+    let c = restarted("a different password");
+    let (s, _, _) = send(&c, req("POST", "/api/invoke/app_info", Some(&tok), true, Body::from("{}"))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    drop(a);
     let _ = std::fs::remove_dir_all(d);
 }

@@ -10,3 +10,15 @@
 .web-upd { gap: 8px; }
 .web-upd p { margin: 0; }
 .spinner.tiny { vertical-align: -2px; }
+.web-panel { max-width: 860px; }
+.web-panel .dialog-body { gap: 10px; max-height: calc(100vh - 200px); overflow: auto; }
+.web-run { border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; background: var(--bg); display: flex; flex-direction: column; gap: 6px; }
+.web-run-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.web-run .chip.ok { color: var(--green); } .web-run .chip.bad { color: var(--red); } .web-run .chip.warn { color: var(--amber); }
+.web-last { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.web-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-left: -4px; }
+.web-actions .link.bad { color: var(--red); }
+.web-files { display: flex; flex-direction: column; gap: 2px; }
+.web-names { display: flex; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.web-log { max-height: 300px; overflow: auto; background: var(--bg-code); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 0; white-space: pre-wrap; word-break: break-all; }
+.web-badge { display: inline-block; min-width: 16px; padding: 0 5px; border-radius: 999px; background: var(--blue); color: #06121f; font-size: 11px; font-weight: 700; text-align: center; }

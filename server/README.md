@@ -98,7 +98,8 @@ got the certificate by itself and renews it.
 ## Updates
 
 Rekit keeps itself up to date. Every night it checks GitHub, and when there's a newer
-version it builds it while the site keeps working, then restarts (you'll sign in again).
+version it builds it while the site keeps working, then restarts. You stay signed in, but a
+run that's still going at that moment is stopped (Runs shows it as interrupted).
 If the new version doesn't build or start, it stays on the one it had. In the site, the
 **Settings › Updates** section shows which version you have, and **Check now** /
 **Update now** do it right away.
@@ -117,10 +118,17 @@ website never gets control of Docker. If you followed the manual steps below ins
 | stop it | `docker compose down` |
 | start it again | `docker compose up -d` |
 | change the password | edit `.env`, then `docker compose up -d` |
-| free up disk space (deletes uploads and results) | `docker compose exec rekit sh -c 'rm -rf /data/files/* /data/out/* /data/runs/*'` |
+| see or delete what's stored | **Files** (top right in the site) |
+| free up all disk space (deletes every upload and result) | `docker compose exec rekit sh -c 'rm -rf /data/files/* /data/out/* /data/runs/*'` |
 
 Your uploads, results, renames and the saved API key live in a Docker volume
-(`server_rekit-data`), so they survive updates and restarts.
+(`server_rekit-data`), so they survive updates and restarts. Folders nobody has touched
+for 30 days are deleted on their own (`REKIT_KEEP_DAYS`).
+
+**Runs keep going when you close the tab.** Decompiles, source exports, Recover and
+Automatic run on the server. Close the tab or lose your connection, and they carry on;
+when you come back, **Runs** (top right) shows them with their progress, log and
+results. **Files** (top right) lists what's stored, with Open, Download and Delete.
 
 **If the site doesn't load:** check that the domain points at the server
 (`ping rekit.yourdomain.com` shows its IP), that ports 80 and 443 are open in
@@ -129,8 +137,9 @@ the provider's firewall too, and look at `docker compose logs caddy`.
 ## Security
 
 - Every page and API call needs the password. After 5 wrong passwords from one
-  address, sign-in from it is locked for 15 minutes. Sessions last 7 days;
-  **Sign out** (top right) ends yours.
+  address, sign-in from it is locked for 15 minutes. Sessions last 7 days
+  and survive restarts and updates (the server keeps only a hash of each);
+  changing the password signs everyone out. **Sign out** (top right) ends yours.
 - The sign-in cookie is HTTPS-only and can't be read by scripts or sent by
   other websites. The pages allow scripts only from your server.
 - rekit-web only runs rekit's own analysis commands, and only on files in its
@@ -153,6 +162,7 @@ In `.env`:
 | `ANTHROPIC_API_KEY` | Explain's key, if you'd rather not paste it in Settings | none |
 | `REKIT_MAX_UPLOAD_MB` | biggest upload | 2048 |
 | `REKIT_MAX_JOBS` | rekit runs at once; the rest wait their turn | 2 |
+| `REKIT_KEEP_DAYS` | delete uploads and results untouched this many days (0 = never) | 30 |
 
 ## Without a domain
 
