@@ -105,6 +105,14 @@ The installer adds **rekit** to the Start menu: a desktop window over the same e
   button that stops rekit and the tools it started. Ctrl J shows or hides it.
 - **Automatic:** drop many files, tick the steps, and get a report (and source projects)
   in `Documents\rekit\runs`.
+- **Explain with Claude** (inspector): asks Claude what the selected function does and
+  suggests a name, a function comment and a few instruction comments. You tick which to
+  keep and edit them; Apply saves them with `rename` / `comment`, like the inspector does.
+  Needs your Anthropic API key (Settings › AI; kept in Windows Credential Manager, or set
+  `ANTHROPIC_API_KEY`). Default model Claude Opus 5.5 at medium effort; Sonnet, Haiku and
+  Fable can be picked there. Only when you click it, the function's decompiled C,
+  disassembly and the names of its callers and callees go to Anthropic; nothing else
+  leaves the computer.
 
 - **First launch:** a short tour (four tips on Start, four more when you open your first
   file). Esc skips it; Help › Getting-started tour shows it again.
@@ -117,7 +125,9 @@ The installer adds **rekit** to the Start menu: a desktop window over the same e
 
 It's a Tauri app in `desktop/` (HTML/CSS/JS in `desktop/ui/`), and it runs the `rekit`
 program next to it with `--json` for everything, so the window and the command line always
-agree. Build: `cd desktop && cargo build --release` (Windows needs WebView2, built into
+agree. Explain is the one part that isn't a rekit command: `desktop/src/ai.rs` calls the
+Anthropic Messages API from the Rust side (the page never sees the key), and its tests run
+against a fake API server (`cd desktop && cargo test`). Build: `cd desktop && cargo build --release` (Windows needs WebView2, built into
 Windows 11; Linux needs the webkit2gtk packages Tauri lists).
 
 ## Web page on localhost

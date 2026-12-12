@@ -4,8 +4,13 @@
 //! command-line program (installed next to this one) with `--json`, so the
 //! window shows exactly what `rekit` prints, and the engine stays a single,
 //! tested program. Only rekit's own analysis commands can be run.
+//!
+//! The one exception is Explain (ai.rs), which asks Claude about a function
+//! when you click it, with your own Anthropic API key.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod ai;
 
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -400,6 +405,10 @@ fn main() {
             write_report,
             open_folder,
             find_tools,
+            ai::ai_explain,
+            ai::ai_key_status,
+            ai::ai_set_key,
+            ai::ai_clear_key,
             app_info,
             open_release
         ])
