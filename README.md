@@ -228,6 +228,8 @@ Full Ghidra and ILSpy, when you want them:
 
 - **Native code (C/C++):** [Ghidra](https://github.com/NationalSecurityAgency/ghidra/releases), run headless. Install it (it needs a 64-bit JDK), then pass `--ghidra <install folder>` or set `GHIDRA_INSTALL_DIR`.
   The first `decompile` of a file imports and analyzes it into a cached Ghidra project (`~/.cache/rekit`), which can take a few minutes for a big game. After that each run reuses the cache read-only and takes seconds. `--fresh` rebuilds it.
+
+  rekit's own code analysis (functions, xrefs, CFG) is cached the same way, in `~/.cache/rekit/analysis`, keyed by the file's SHA-256, for any file that takes more than a moment to analyze. Later commands on the same file, each MCP call and each click in the window, load it instead of analyzing again. `--fresh` skips it; the oldest entries are removed past 64 files or 2 GB.
   rekit passes its own function names and your `rename`s to Ghidra, so the C uses them. It also works out the address offset when Ghidra loads the file at a different base (e.g. 0x100000 for Linux PIE).
 - **.NET (C#, VB.NET, Unity's Assembly-CSharp.dll):** ILSpy's command-line tool, `dotnet tool install --global ilspycmd`. rekit picks it automatically for .NET files. You get near-original C#, usually with the original names.
 

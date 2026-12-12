@@ -423,8 +423,7 @@ pub fn run_step(
             break Some(st);
         }
         if start.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::proc::kill_tree(&mut child);
             timed_out = true;
             break None;
         }

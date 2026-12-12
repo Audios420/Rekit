@@ -4,7 +4,7 @@
 //! `; comments`) comes from an optional [`Analysis`], and works with any decoder.
 
 use crate::analysis::Analysis;
-use crate::binary::Binary;
+use crate::binary::{Binary, SymbolIndex};
 use crate::decode::Insn;
 
 #[derive(Debug, Clone)]
@@ -28,13 +28,19 @@ pub struct Options {
 /// Explain what an instruction refers to, e.g. `KERNEL32!ExitProcess`,
 /// `sub_401040`, or `"HIGH SCORE: %d"`.
 pub fn describe(bin: &Binary, an: Option<&Analysis>, data: &[u8], insn: &Insn) -> Option<String> {
+    describe_with(bin, &bin.symbol_index(), an, data, insn)
+}
+
+fn describe_with(
+    bin: &Binary,
+    index: &SymbolIndex,
+    an: Option<&Analysis>,
+    data: &[u8],
+    insn: &Insn,
+) -> Option<String> {
     let name = |a: u64| {
-        an.and_then(|an| an.name_of(bin, a)).or_else(|| {
-            bin.symbols
-                .iter()
-                .find(|s| s.addr == a)
-                .map(|s| s.name.clone())
-        })
+        an.and_then(|an| an.name_of(bin, a))
+            .or_else(|| index.at(a, false).map(|i| bin.symbols[i].name.clone()))
     };
     if let Some(t) = insn.target {
         if let Some(n) = name(t) {
@@ -128,6 +134,7 @@ fn listing(
     formatter.options_mut().set_hex_prefix("0x");
     formatter.options_mut().set_hex_suffix("");
 
+    let index = bin.symbol_index();
     let mut lines = Vec::new();
     let mut instr = Instruction::default();
     let mut text = String::new();
@@ -140,7 +147,11 @@ fn listing(
         let facts = IcedDecoder.decode(raw, instr.ip(), bitness);
         let label = an
             .and_then(|a| a.functions.get(&instr.ip()).map(|f| f.name.clone()))
-            .or_else(|| bin.symbol_at(instr.ip()).map(|s| s.name.clone()));
+            .or_else(|| {
+                index
+                    .at(instr.ip(), true)
+                    .map(|i| bin.symbols[i].name.clone())
+            });
         lines.push(Line {
             addr: instr.ip(),
             bytes: raw.to_vec(),
@@ -150,7 +161,9 @@ fn listing(
                 text.clone()
             },
             label,
-            comment: facts.as_ref().and_then(|i| describe(bin, an, data, i)),
+            comment: facts
+                .as_ref()
+                .and_then(|i| describe_with(bin, &index, an, data, i)),
         });
         if opts.stop_at_ret && facts.map(|i| i.flow) == Some(Flow::Return) {
             break;

@@ -12,10 +12,19 @@
 //! `--root` (the current folder by default).
 
 use crate::json::{self, Json};
+use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// Most tool calls running at once; more wait their turn.
+const MAX_CONCURRENT_CALLS: usize = 4;
+/// Extra time the MCP server gives decompile/export over rekit's own
+/// `--timeout`, so rekit times out first and reports why.
+const DEADLINE_MARGIN: Duration = Duration::from_secs(120);
 
 /// Protocol revisions this server speaks, newest first.
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -269,6 +278,11 @@ pub struct Server {
     /// Extra flags passed to every call (--ghidra, --ilspy).
     passthrough: Vec<String>,
     tools: Vec<Tool>,
+    /// Held by rename/comment, so two edits of FILE.rekit.json never race.
+    notes_lock: Mutex<()>,
+    /// Held by decompile/export, so two never share a Ghidra project at once.
+    /// Read-only calls take neither and run in parallel with everything.
+    heavy_lock: Mutex<()>,
 }
 
 /// Remove `.` and `..` without touching the disk (for paths that don't exist yet).
@@ -340,6 +354,8 @@ impl Server {
             timeout,
             passthrough,
             tools: tools(),
+            notes_lock: Mutex::new(()),
+            heavy_lock: Mutex::new(()),
         })
     }
 
@@ -421,7 +437,6 @@ impl Server {
             }
         }
         let mut argv = vec![tool.command.to_string()];
-        argv.extend(positional);
         argv.extend(flags);
         let lists = tool.params.iter().any(|p| p.name == "limit");
         if lists && args.get("limit").is_none() {
@@ -433,11 +448,22 @@ impl Server {
         if matches!(tool.command, "decompile" | "export") {
             argv.extend(self.passthrough.iter().cloned());
         }
+        // Positional values (file, address, new name, comment text) go after
+        // "--" so text the AI wrote that starts with "--" stays text, rather
+        // than being read as an option (a comment of "--json" used to delete
+        // the existing comment).
+        argv.push("--".into());
+        argv.extend(positional);
         Ok(argv)
     }
 
-    /// Run rekit with a deadline; returns (success, text for the AI).
-    fn run(&self, argv: &[String], timeout: Duration) -> (bool, String) {
+    /// Run rekit with a deadline; None if `cancel` was set while it ran.
+    fn run(
+        &self,
+        argv: &[String],
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Option<(bool, String)> {
         let child = Command::new(&self.exe)
             .args(argv)
             .current_dir(&self.roots[0])
@@ -447,7 +473,7 @@ impl Server {
             .spawn();
         let mut child = match child {
             Ok(c) => c,
-            Err(e) => return (false, format!("could not start rekit: {e}")),
+            Err(e) => return Some((false, format!("could not start rekit: {e}"))),
         };
         let mut out_pipe = child.stdout.take();
         let mut err_pipe = child.stderr.take();
@@ -466,12 +492,17 @@ impl Server {
             b
         });
         let start = Instant::now();
+        let mut cancelled = false;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(s)) => break Some(s),
+                Ok(None) if cancel.load(Ordering::Relaxed) => {
+                    crate::proc::kill_tree(&mut child);
+                    cancelled = true;
+                    break None;
+                }
                 Ok(None) if start.elapsed() > timeout => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    crate::proc::kill_tree(&mut child);
                     break None;
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
@@ -480,11 +511,14 @@ impl Server {
         };
         let out = String::from_utf8_lossy(&t_out.join().unwrap_or_default()).into_owned();
         let err = String::from_utf8_lossy(&t_err.join().unwrap_or_default()).into_owned();
+        if cancelled {
+            return None;
+        }
         let Some(status) = status else {
-            return (
+            return Some((
                 false,
                 format!("timed out after {}s: {}", timeout.as_secs(), argv.join(" ")),
-            );
+            ));
         };
         let mut text = out.trim_end().to_string();
         let err = err.trim();
@@ -507,10 +541,11 @@ impl Server {
                 "{cut}\n\n[output cut at {MAX_OUTPUT} characters: narrow it with grep, limit, or a specific address]"
             );
         }
-        (status.success(), text)
+        Some((status.success(), text))
     }
 
-    fn call(&self, params: &Json) -> Json {
+    /// Run one tools/call. None if it was cancelled (no reply is sent then).
+    fn call(&self, params: &Json, cancel: &AtomicBool) -> Option<Json> {
         let name = params.get("name").and_then(Json::as_str).unwrap_or("");
         let empty = Json::Obj(vec![]);
         let args = params.get("arguments").unwrap_or(&empty);
@@ -527,20 +562,37 @@ impl Server {
                 .build()
         };
         let Some(tool) = self.tools.iter().find(|t| t.name == name) else {
-            return result(false, format!("unknown tool '{name}'"));
+            return Some(result(false, format!("unknown tool '{name}'")));
         };
         let argv = match self.argv(tool, args) {
             Ok(a) => a,
-            Err(e) => return result(false, e),
+            Err(e) => return Some(result(false, e)),
         };
-        let timeout = if matches!(tool.command, "decompile" | "export") {
-            self.timeout.max(Duration::from_secs(1800))
-        } else {
-            self.timeout
+        let timeout = self.timeout_for(tool.command);
+        let lock = match tool.command {
+            "decompile" | "export" => Some(&self.heavy_lock),
+            _ if tool.writes => Some(&self.notes_lock),
+            _ => None,
         };
+        let _guard = lock.map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         eprintln!("rekit mcp: {}", argv.join(" "));
-        let (ok, text) = self.run(&argv, timeout);
-        result(ok, text)
+        let (ok, text) = self.run(&argv, timeout, cancel)?;
+        Some(result(ok, text))
+    }
+
+    /// How long a call may run. Decompile and export get rekit's own
+    /// `--timeout` default plus a margin, so rekit's limit fires first and
+    /// the AI gets its explanation rather than a bare "timed out".
+    fn timeout_for(&self, command: &str) -> Duration {
+        let own = match command {
+            "decompile" => Duration::from_secs(1800),
+            "export" => Duration::from_secs(3600),
+            _ => return self.timeout,
+        };
+        self.timeout.max(own + DEADLINE_MARGIN)
     }
 
     /// Answer one JSON-RPC message; None for notifications.
@@ -596,7 +648,7 @@ impl Server {
                     .field("tools", Json::Arr(self.tools.iter().map(schema).collect()))
                     .build(),
             ),
-            "tools/call" => reply(self.call(params)),
+            "tools/call" => reply(self.call(params, &AtomicBool::new(false))?),
             "resources/list" => reply(Json::obj().field("resources", Json::Arr(vec![])).build()),
             "prompts/list" => reply(Json::obj().field("prompts", Json::Arr(vec![])).build()),
             _ => Some(error(id, -32601, &format!("method not found: {method}"))),
@@ -619,6 +671,11 @@ fn error(id: Option<Json>, code: i64, message: &str) -> Json {
 }
 
 /// Serve on stdin/stdout until the client closes stdin.
+///
+/// Each tools/call runs on its own thread (at most MAX_CONCURRENT_CALLS at
+/// once), so a long decompile doesn't block ping, tools/list or quick reads,
+/// and `notifications/cancelled` stops the call's rekit process (and anything
+/// it started). Replies go through one locked stdout, one line each.
 pub fn serve(server: &Server) -> Result<(), String> {
     eprintln!(
         "rekit mcp {}: ready (allowed: {})",
@@ -630,25 +687,91 @@ pub fn serve(server: &Server) -> Result<(), String> {
             .collect::<Vec<_>>()
             .join(", ")
     );
+    let out = Mutex::new(std::io::stdout());
+    let send = |r: &Json| -> Result<(), String> {
+        let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+        writeln!(o, "{}", r.compact()).map_err(|e| e.to_string())?;
+        o.flush().map_err(|e| e.to_string())
+    };
+    // Request id (compact JSON) -> its cancel flag, while the call runs.
+    let running: Mutex<HashMap<String, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
+    let slots = (Mutex::new(0usize), Condvar::new());
     let stdin = std::io::stdin();
-    let mut out = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        if line.trim().is_empty() {
-            continue;
+    std::thread::scope(|scope| -> Result<(), String> {
+        for line in stdin.lock().lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let msg = match json::parse(&line) {
+                Ok(Json::Arr(_)) => {
+                    send(&error(None, -32600, "batches are not supported"))?;
+                    continue;
+                }
+                Ok(m) => m,
+                Err(e) => {
+                    send(&error(None, -32700, &format!("parse error: {e}")))?;
+                    continue;
+                }
+            };
+            let method = msg.get("method").and_then(Json::as_str).unwrap_or("");
+            if method == "notifications/cancelled" {
+                let id = msg
+                    .get("params")
+                    .and_then(|p| p.get("requestId"))
+                    .map(Json::compact);
+                if let Some(flag) = id.and_then(|id| running.lock().unwrap().get(&id).cloned()) {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                continue;
+            }
+            let id = msg.get("id").cloned();
+            match (method, id) {
+                ("tools/call", Some(id)) => {
+                    let key = id.compact();
+                    let flag = Arc::new(AtomicBool::new(false));
+                    running.lock().unwrap().insert(key.clone(), flag.clone());
+                    let (running, slots, send) = (&running, &slots, &send);
+                    scope.spawn(move || {
+                        {
+                            let mut n = slots.0.lock().unwrap();
+                            while *n >= MAX_CONCURRENT_CALLS {
+                                n = slots.1.wait(n).unwrap();
+                            }
+                            *n += 1;
+                        }
+                        let empty = Json::Obj(vec![]);
+                        let params = msg.get("params").unwrap_or(&empty);
+                        let result = server.call(params, &flag);
+                        running.lock().unwrap().remove(&key);
+                        *slots.0.lock().unwrap() -= 1;
+                        slots.1.notify_one();
+                        if let Some(result) = result {
+                            let reply = Json::obj()
+                                .field("jsonrpc", "2.0")
+                                .field("id", id)
+                                .field("result", result)
+                                .build();
+                            if let Err(e) = send(&reply) {
+                                eprintln!("rekit mcp: could not write a reply: {e}");
+                            }
+                        }
+                    });
+                }
+                _ if msg.get("method").is_some() => {
+                    if let Some(r) = server.handle(&msg) {
+                        send(&r)?;
+                    }
+                }
+                _ => {} // a response to a request we never sent
+            }
         }
-        let reply = match json::parse(&line) {
-            Ok(Json::Arr(_)) => Some(error(None, -32600, "batches are not supported")),
-            Ok(msg) if msg.get("method").is_some() => server.handle(&msg),
-            Ok(_) => None, // a response to a request we never sent
-            Err(e) => Some(error(None, -32700, &format!("parse error: {e}"))),
-        };
-        if let Some(r) = reply {
-            writeln!(out, "{}", r.compact()).map_err(|e| e.to_string())?;
-            out.flush().map_err(|e| e.to_string())?;
+        // stdin closed: stop whatever is still running, then let the scope join.
+        for flag in running.lock().unwrap().values() {
+            flag.store(true, Ordering::Relaxed);
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Setup snippets for common AI tools, with this rekit's real path.
@@ -688,7 +811,8 @@ same "mcpServers" block. Codex CLI (~/.codex/config.toml):
   args = ["mcp", "--root", "{rj}"]
 
 Options: --root DIR (repeatable; files outside are refused), --ghidra DIR, --ilspy PATH,
---timeout SECS (per call, default 120; decompile/export get at least 30 minutes).
+--timeout SECS (per call, default 120; decompile gets at least 32 minutes and export 62, a
+little more than their own limits).
 "#,
         ej = j(&exe_s),
         rj = j(&root_s),

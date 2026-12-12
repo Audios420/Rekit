@@ -33,7 +33,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: windows-cargo-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          key: windows-cargo-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}
 
       - name: Build the built-in decompiler (engine/, MSVC)
         run: cargo build --release --manifest-path engine/Cargo.toml
