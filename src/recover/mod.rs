@@ -8,6 +8,8 @@
 //! .NET, Unity and native code go through `rekit export` (in main.rs); this
 //! module handles Python, Java and embedded script archives itself.
 
+pub mod android;
+pub mod axml;
 pub mod java;
 pub mod python;
 pub mod stdlib;
@@ -94,6 +96,8 @@ pub enum Kind {
         language: String,
         embedded: bool,
     },
+    /// An Android app (.apk, .aab, .xapk/.apks, .dex).
+    Android(Box<android::Scan>),
     /// Machine code (C, C++, VB6 native, Delphi, Go...).
     Native,
     Unknown,
@@ -109,6 +113,20 @@ pub struct Detected {
     pub fidelity: Fidelity,
     /// Things worth knowing about this file (packers, engines...).
     pub notes: Vec<String>,
+}
+
+impl Detected {
+    /// What the fidelity means for this file.
+    pub fn explain(&self) -> &'static str {
+        if let Kind::Android(s) = &self.kind {
+            if self.fidelity == Fidelity::Reconstruction {
+                if let Some(e) = s.explain() {
+                    return e;
+                }
+            }
+        }
+        self.fidelity.explain()
+    }
 }
 
 const MEI_MAGIC: &[u8] = b"MEI\x0c\x0b\x0a\x0b\x0e";
@@ -249,6 +267,16 @@ pub fn detect(path: &Path, data: &[u8]) -> Detected {
         fidelity,
         notes: Vec::new(),
     };
+    if let Some(scan) = android::scan(data) {
+        let (language, fidelity) = scan.primary();
+        return Detected {
+            what: scan.describe(),
+            notes: scan.notes(),
+            language,
+            fidelity,
+            kind: Kind::Android(Box::new(scan)),
+        };
+    }
     if is_class_file(data) {
         return d(
             Kind::Class,
@@ -301,7 +329,7 @@ pub fn detect(path: &Path, data: &[u8]) -> Detected {
         Ok(b) => b,
         Err(_) => return d(
             Kind::Unknown,
-            "not a program rekit recognizes (expected .exe, .dll, ELF, .jar, .class, .pyc or .zip)"
+            "not a program rekit recognizes (expected .exe, .dll, ELF, .apk, .jar, .class, .pyc or .zip)"
                 .into(),
             "",
             Fidelity::None,
@@ -553,7 +581,7 @@ pub fn report(
         det.what,
         if det.language.is_empty() { "unknown" } else { det.language },
         det.fidelity.key(),
-        det.fidelity.explain()
+        det.explain()
     );
     let notes: Vec<&String> = det
         .notes

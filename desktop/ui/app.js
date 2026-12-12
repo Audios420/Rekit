@@ -212,7 +212,7 @@ async function loadTools() {
 async function browse(multiple) {
   if (!T) return null;
   return T.dialog.open({ multiple, directory: false, title: multiple ? 'Files to analyze' : 'Open a program',
-    filters: [{ name: 'Programs', extensions: ['exe', 'dll', 'so', 'elf', 'bin', 'out', 'jar', 'class', 'pyc', 'zip', 'love'] }, { name: 'All files', extensions: ['*'] }] });
+    filters: [{ name: 'Programs', extensions: ['exe', 'dll', 'so', 'elf', 'bin', 'out', 'jar', 'class', 'pyc', 'zip', 'love', 'apk', 'aab', 'xapk', 'apks', 'apkm', 'dex'] }, { name: 'All files', extensions: ['*'] }] });
 }
 
 // ------------------------------------------------------------ tabs

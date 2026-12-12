@@ -52,6 +52,9 @@ impl Env {
             .env_remove("JAVA_HOME")
             .env_remove("REKIT_PYCDC")
             .env_remove("REKIT_JAVA_DECOMPILER")
+            .env_remove("REKIT_JADX")
+            .env_remove("REKIT_APKTOOL")
+            .env_remove("REKIT_HERMES_DECOMPILER")
             .env_remove("REKIT_UNCOMPYLE6")
             .env_remove("REKIT_DECOMPYLE3")
             .env_remove("GHIDRA_INSTALL_DIR")
@@ -491,4 +494,411 @@ fn native_programs_are_reconstructions() {
     assert_eq!(d.kind, Kind::Native);
     assert_eq!(d.fidelity, recover::Fidelity::Reconstruction);
     assert!(d.fidelity.explain().contains("not the original"));
+}
+
+// ------------------------------------------------------------------ Android
+
+/// A compiled AndroidManifest.xml for com.example.game with a launcher activity.
+fn manifest() -> Vec<u8> {
+    const NONE: u32 = u32::MAX;
+    let strings = [
+        "versionCode",
+        "versionName",
+        "name",
+        "android",
+        "http://schemas.android.com/apk/res/android",
+        "",
+        "package",
+        "manifest",
+        "com.example.game",
+        "2.0",
+        "application",
+        "activity",
+        ".MainActivity",
+        "intent-filter",
+        "action",
+        "android.intent.action.MAIN",
+        "category",
+        "android.intent.category.LAUNCHER",
+        "uses-sdk",
+        "minSdkVersion",
+    ];
+    rekit::recover::axml::build(&strings, &[0x0101_021b, 0x0101_021c, 0x0101_0003], |b| {
+        b.ns(3, 4);
+        b.start(
+            7,
+            &[
+                (4, 0, None, 0x10, 7),
+                (4, 1, Some(9), 0x03, 9),
+                (NONE, 6, Some(8), 0x03, 8),
+            ],
+        );
+        b.start(18, &[(4, 19, None, 0x10, 24)]);
+        b.end(18);
+        b.start(10, &[]);
+        b.start(11, &[(4, 2, Some(12), 0x03, 12)]);
+        b.start(13, &[]);
+        b.start(14, &[(4, 2, Some(15), 0x03, 15)]);
+        b.end(14);
+        b.start(16, &[(4, 2, Some(17), 0x03, 17)]);
+        b.end(16);
+        b.end(13);
+        b.end(11);
+        b.end(10);
+        b.end(7);
+    })
+}
+
+/// A dex header (enough for detection) that mentions Kotlin.
+fn dex() -> Vec<u8> {
+    let mut d = b"dex\n035\0".to_vec();
+    d.resize(0x70, 0);
+    d.extend_from_slice(b"Lkotlin/Metadata;");
+    d
+}
+
+/// LZ4 block holding `data` as one run of literals (what XALZ decoders accept).
+fn lz4_literals(data: &[u8]) -> Vec<u8> {
+    let mut v = vec![0xf0];
+    let mut n = data.len() - 15;
+    while n >= 255 {
+        v.push(255);
+        n -= 255;
+    }
+    v.push(n as u8);
+    v.extend_from_slice(data);
+    v
+}
+
+fn xalz(data: &[u8]) -> Vec<u8> {
+    let mut v = b"XALZ".to_vec();
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    v.extend_from_slice(&lz4_literals(data));
+    v
+}
+
+/// Fake jadx: `jadx -d DIR [options] INPUT...` writes a Gradle project, and
+/// records its inputs.
+const FAKE_JADX: &str = "#!/bin/sh\nout=\"$2\"\nshift 2\nfor a in \"$@\"; do case \"$a\" in --*) ;; error) ;; *) echo \"$a\" >> \"$out.inputs\";; esac; done\n\
+    mkdir -p \"$out/app/src/main/java/com/example/game\" \"$out/app/src/main/java/androidx/core\" \"$out/app/src/main/res/values\"\n\
+    echo 'package com.example.game; public class MainActivity { void onCreate() {} }' > \"$out/app/src/main/java/com/example/game/MainActivity.java\"\n\
+    echo 'package androidx.core; class Lib { /* JADX ERROR: Method dump skipped */ }' > \"$out/app/src/main/java/androidx/core/Lib.java\"\n\
+    echo '<resources/>' > \"$out/app/src/main/res/values/strings.xml\"\nexit 3\n";
+
+#[test]
+fn detects_android_containers() {
+    let m = manifest();
+    let d = dex();
+    let apk = write_stored(&[
+        ("AndroidManifest.xml", &m),
+        ("classes.dex", &d),
+        ("resources.arsc", b"x"),
+    ]);
+    let det = recover::detect(Path::new("game.apk"), &apk);
+    let Kind::Android(scan) = &det.kind else {
+        panic!("{det:?}")
+    };
+    assert_eq!(scan.container, recover::android::Container::Apk);
+    assert_eq!(scan.manifest.package.as_deref(), Some("com.example.game"));
+    assert_eq!(
+        scan.manifest.launcher.as_deref(),
+        Some("com.example.game.MainActivity")
+    );
+    assert!(scan.kotlin);
+    assert!(det.what.contains("com.example.game 2.0"), "{}", det.what);
+    assert_eq!(det.fidelity, recover::Fidelity::NearOriginal);
+
+    let aab = write_stored(&[
+        ("BundleConfig.pb", b""),
+        ("base/manifest/AndroidManifest.xml", b"proto"),
+        ("base/dex/classes.dex", &d),
+        ("base/lib/arm64-v8a/libflutter.so", b"\x7fELF"),
+    ]);
+    let det = recover::detect(Path::new("game.aab"), &aab);
+    let Kind::Android(scan) = &det.kind else {
+        panic!("{det:?}")
+    };
+    assert_eq!(scan.container, recover::android::Container::Aab);
+    assert_eq!(scan.dex_files, 1);
+    assert!(det.what.contains("Flutter"), "{}", det.what);
+    assert_eq!(det.fidelity, recover::Fidelity::Reconstruction);
+    assert!(det.explain().contains("blutter"), "{}", det.explain());
+
+    let det = recover::detect(Path::new("classes.dex"), &d);
+    assert!(
+        matches!(&det.kind, Kind::Android(s) if s.container == recover::android::Container::Dex)
+    );
+
+    // An APK holding .js and .lua assets is still an APK, not a zip of scripts.
+    let apk = write_stored(&[
+        ("AndroidManifest.xml", &m),
+        ("classes.dex", &d),
+        ("assets/a.lua", b"x"),
+        ("assets/b.lua", b"x"),
+        ("lib/armeabi-v7a/libcocos2dlua.so", b"x"),
+    ]);
+    let det = recover::detect(Path::new("game.apk"), &apk);
+    assert!(matches!(&det.kind, Kind::Android(_)), "{det:?}");
+    assert!(det.what.contains("Cocos"), "{}", det.what);
+
+    // Damaged APKs never panic.
+    for cut in (0..apk.len()).step_by(7) {
+        let _ = recover::detect(Path::new("x.apk"), &apk[..cut]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn apk_comes_back_as_an_android_studio_project() {
+    let env = Env::new("apk");
+    let m = manifest();
+    let d = dex();
+    let apk = env.write(
+        "game.apk",
+        &write_stored(&[
+            ("AndroidManifest.xml", &m),
+            ("classes.dex", &d),
+            ("resources.arsc", b"x"),
+            ("lib/arm64-v8a/libgame.so", b"\x7fELF arm"),
+            ("lib/arm64-v8a/libc++_shared.so", b"\x7fELF"),
+        ]),
+    );
+    let (ok, out, _) = env.rekit(&["recover", &apk, "--detect", "--json"]);
+    assert!(ok);
+    assert!(out.contains("\"kind\": \"android-apk\""), "{out}");
+    assert!(out.contains("\"tool\": \"jadx\""), "{out}");
+
+    // No jadx: the manifest is decoded and the bytecode pulled out.
+    let (ok, out, err) = env.rekit(&[
+        "recover",
+        &apk,
+        "--out",
+        &env.path("nojadx").to_string_lossy(),
+        "--json",
+    ]);
+    assert!(ok, "{out}\n{err}");
+    let xml = read(env.path("nojadx/project/app/src/main/AndroidManifest.xml"));
+    assert!(
+        xml.contains("package=\"com.example.game\"") && xml.contains("android.intent.action.MAIN"),
+        "{xml}"
+    );
+    assert!(env.path("nojadx/dex/classes.dex").is_file());
+    assert!(out.contains("\"fidelity\": \"none\""), "{out}");
+    assert!(out.contains("Install jadx"), "{out}");
+    // ARM-only native code is pulled out, runtimes are not.
+    assert!(env.path("nojadx/native/arm64-v8a/libgame.so").is_file());
+    assert!(!env
+        .path("nojadx/native/arm64-v8a/libc++_shared.so")
+        .exists());
+
+    env.tool("jadx", FAKE_JADX);
+    let (ok, out, err) = env.rekit(&["recover", &apk]);
+    assert!(ok, "{out}\n{err}");
+    let main =
+        read(env.path("game-source/project/app/src/main/java/com/example/game/MainActivity.java"));
+    assert!(main.contains("onCreate"));
+    let report = read(env.path("game-source/RECOVERY.md"));
+    assert!(report.contains("Android Studio"), "{report}");
+    assert!(
+        report.contains("1 of the 2 classes are the app's own"),
+        "{report}"
+    );
+    assert!(
+        report.contains("| com.example.game.MainActivity | ok |"),
+        "{report}"
+    );
+    assert!(
+        report.contains("| androidx.core.Lib | partial |"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Starts at the activity com.example.game.MainActivity"),
+        "{report}"
+    );
+    assert!(report.contains("apktool"), "{report}");
+}
+
+#[cfg(unix)]
+#[test]
+fn react_native_bundles_come_back_as_javascript() {
+    let env = Env::new("rn");
+    let m = manifest();
+    let d = dex();
+    let js = env.write(
+        "rn.apk",
+        &write_stored(&[
+            ("AndroidManifest.xml", &m),
+            ("classes.dex", &d),
+            (
+                "assets/index.android.bundle",
+                b"__d(function(g,r,i,a,m,e,d){console.log('hi')},0);",
+            ),
+        ]),
+    );
+    let (ok, out, err) = env.rekit(&["recover", &js]);
+    assert!(ok, "{out}\n{err}");
+    assert!(
+        read(env.path("rn-source/javascript/index.android.bundle.js"))
+            .contains("console.log('hi')")
+    );
+    assert!(read(env.path("rn-source/RECOVERY.md")).contains("| index.android.bundle | original |"));
+
+    let mut hbc = vec![0xc6, 0x1f, 0xbc, 0x03, 0xc1, 0x03, 0x19, 0x1f, 96, 0, 0, 0];
+    hbc.resize(256, 0);
+    let h = env.write(
+        "hermes.apk",
+        &write_stored(&[
+            ("AndroidManifest.xml", &m),
+            ("classes.dex", &d),
+            ("assets/index.android.bundle", &hbc),
+        ]),
+    );
+    let det = recover::detect(Path::new(&h), &std::fs::read(&h).unwrap());
+    assert!(det.what.contains("React Native (Hermes)"), "{}", det.what);
+    let (ok, out, err) = env.rekit(&["recover", &h]);
+    assert!(ok, "{out}\n{err}");
+    assert!(env
+        .path("hermes-source/javascript/index.android.bundle.hbc")
+        .is_file());
+    assert!(read(env.path("hermes-source/RECOVERY.md")).contains("pip install hermes-dec"));
+
+    env.tool(
+        "hbc-decompiler",
+        "#!/bin/sh\necho 'r0 = global;' > \"$2\"\n",
+    );
+    let (ok, out, err) = env.rekit(&["recover", &h, "--out", &env.path("h2").to_string_lossy()]);
+    assert!(ok, "{out}\n{err}");
+    assert!(
+        read(env.path("h2/javascript/index.android.bundle.decompiled.js")).contains("r0 = global")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn split_apks_unity_and_xamarin_route_to_the_right_tools() {
+    let env = Env::new("droid");
+    let m = manifest();
+    let d = dex();
+    env.tool("jadx", FAKE_JADX);
+    env.tool(
+        "ilspycmd",
+        "#!/bin/sh\n# ilspycmd -p -o DIR FILE\nmkdir -p \"$3\"\necho '<Project/>' > \"$3/x.csproj\"\n\
+         echo \"// from $4\" > \"$3/Decompiled.cs\"\n",
+    );
+
+    // .xapk: the base APK and a config split; jadx gets both.
+    let base = write_stored(&[("AndroidManifest.xml", &m), ("classes.dex", &d)]);
+    let split = write_stored(&[
+        ("AndroidManifest.xml", &m),
+        ("lib/x86_64/libfoo.so", b"\x7fELF"),
+    ]);
+    let x = env.write(
+        "app.xapk",
+        &write_stored(&[
+            ("manifest.json", b"{}"),
+            ("config.x86_64.apk", &split),
+            ("com.example.game.apk", &base),
+        ]),
+    );
+    let (ok, out, err) = env.rekit(&["recover", &x, "--json", "--no-build"]);
+    assert!(ok, "{out}\n{err}");
+    assert!(out.contains("\"kind\": \"android-split-apks\""), "{out}");
+    let inputs = read(env.path("app-source/project.inputs"));
+    let lines: Vec<&str> = inputs.lines().collect();
+    assert_eq!(lines.len(), 2, "{inputs}");
+    assert!(lines[0].ends_with("apks/com.example.game.apk"), "{inputs}");
+    assert!(env.path("app-source/native/x86_64/libfoo.so").is_file());
+
+    // Unity (Mono): Assembly-CSharp.dll goes to ILSpy.
+    let pe = common::build_pe();
+    let u = env.write(
+        "unity.apk",
+        &write_stored(&[
+            ("AndroidManifest.xml", &m),
+            ("classes.dex", &d),
+            ("assets/bin/Data/Managed/Assembly-CSharp.dll", &pe),
+            ("assets/bin/Data/Managed/UnityEngine.dll", &pe),
+            ("lib/arm64-v8a/libunity.so", b"x"),
+            ("lib/arm64-v8a/libmono.so", b"x"),
+        ]),
+    );
+    let (ok, out, err) = env.rekit(&["recover", &u, "--no-build"]);
+    assert!(ok, "{out}\n{err}");
+    assert!(
+        read(env.path("unity-source/unity/Assembly-CSharp/src/Decompiled.cs"))
+            .contains("Assembly-CSharp.dll")
+    );
+    assert!(env
+        .path("unity-source/unity/Managed/UnityEngine.dll")
+        .is_file());
+    assert!(!env.path("unity-source/unity/UnityEngine").exists());
+    assert!(read(env.path("unity-source/RECOVERY.md")).contains("AssetRipper"));
+
+    // IL2CPP: the two files Il2CppDumper needs.
+    let i = env.write(
+        "il2cpp.apk",
+        &write_stored(&[
+            ("AndroidManifest.xml", &m),
+            ("classes.dex", &d),
+            (
+                "assets/bin/Data/Managed/Metadata/global-metadata.dat",
+                b"\xaf\x1b\xb1\xfa",
+            ),
+            ("lib/arm64-v8a/libil2cpp.so", b"\x7fELF"),
+            ("lib/arm64-v8a/libunity.so", b"\x7fELF"),
+        ]),
+    );
+    let (ok, out, err) = env.rekit(&["recover", &i]);
+    assert!(ok, "{out}\n{err}");
+    assert!(env
+        .path("il2cpp-source/il2cpp/arm64-v8a/libil2cpp.so")
+        .is_file());
+    assert!(env
+        .path("il2cpp-source/il2cpp/global-metadata.dat")
+        .is_file());
+    assert!(read(env.path("il2cpp-source/RECOVERY.md")).contains("Il2CppDumper"));
+
+    // Xamarin: XALZ-compressed assemblies; the app's go to ILSpy, the framework's don't.
+    let xa = env.write(
+        "xam.apk",
+        &write_stored(&[
+            ("AndroidManifest.xml", &m),
+            ("classes.dex", &d),
+            ("assemblies/MyApp.dll", &xalz(&pe)),
+            ("assemblies/System.Runtime.dll", &pe),
+            ("lib/arm64-v8a/libmonodroid.so", b"x"),
+        ]),
+    );
+    let (ok, out, err) = env.rekit(&["recover", &xa, "--no-build"]);
+    assert!(ok, "{out}\n{err}");
+    assert!(std::fs::read(env.path("xam-source/dotnet/assemblies/MyApp.dll")).unwrap() == pe);
+    assert!(env
+        .path("xam-source/dotnet/MyApp/src/Decompiled.cs")
+        .is_file());
+    assert!(!env.path("xam-source/dotnet/System.Runtime").exists());
+    let report = read(env.path("xam-source/RECOVERY.md"));
+    assert!(report.contains("Xamarin"), "{report}");
+    assert!(report.contains("| MyApp.dll | ok |"), "{report}");
+}
+
+#[test]
+fn assembly_stores_are_carved() {
+    let pe = common::build_pe();
+    let mut blob = b"XABA\x01\0\0\0".to_vec();
+    blob.resize(64, 0);
+    blob.extend_from_slice(&xalz(&pe));
+    blob.extend_from_slice(&[0; 16]);
+    let got = recover::android::carve_assemblies(&blob);
+    assert_eq!(got.len(), 1);
+    assert!(
+        got[0].1 == pe,
+        "carved {} bytes, expected {}",
+        got[0].1.len(),
+        pe.len()
+    );
+    // Damaged stores never panic.
+    for cut in 0..blob.len() {
+        let _ = recover::android::carve_assemblies(&blob[..cut]);
+    }
 }

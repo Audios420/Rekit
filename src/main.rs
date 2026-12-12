@@ -48,8 +48,10 @@ COMMANDS:
                Works out what FILE is and uses the right path: .NET and Unity (C# via
                ILSpy), Python (PyInstaller, py2exe, .pyc via pycdc/uncompyle6), Java
                (.jar/.class/wrapped .exe via Vineflower or CFR), scripts packed into an
-               .exe (LÖVE and other zips: the original files), native code (C via the
-               built-in decompiler). Writes RECOVERY.md saying how close it is.
+               .exe (LÖVE and other zips: the original files), Android apps (.apk,
+               .aab, .xapk, .dex: Java/Kotlin via jadx as an Android Studio project,
+               plus Unity, Xamarin, React Native, Flutter and native .so parts), native
+               code (C via the built-in decompiler). Writes RECOVERY.md saying how close it is.
                Default folder: FILE-source next to FILE. --detect only says what FILE is.
 
     export     Source code you can build and test, written to a folder:
@@ -104,6 +106,9 @@ OPTIONS:
     --all                  decompile: every function; recover: decompile Python libraries too
     --pycdc <PATH>         recover: the pycdc (Decompyle++) program
     --java-decompiler <P>  recover: Vineflower or CFR (.jar), or a launcher for one
+    --jadx <PATH>          recover: jadx (its launcher, or jadx-*-all.jar) for Android apps
+    --apktool <PATH>       recover: apktool (apktool.jar or its launcher), optional for .apk
+    --hermes <PATH>        recover: hermes-dec's hbc-decompiler, for React Native Hermes bundles
     --detect               recover: only say what the file is and what recovery would give
     --out <DIR>            decompile/export/recover: write files there
     --with <TOOL>          decompile: ghidra | ilspy (default: ilspy for .NET, else ghidra)
@@ -149,6 +154,9 @@ const VALUE_FLAGS: &[&str] = &[
     "--rules",
     "--pycdc",
     "--java-decompiler",
+    "--jadx",
+    "--apktool",
+    "--hermes",
 ];
 const BOOL_FLAGS: &[&str] = &[
     "--json",
@@ -1706,13 +1714,14 @@ fn kind_key(k: &rekit::recover::Kind) -> &'static str {
         Kind::Class => "class",
         Kind::JavaExe => "java-exe",
         Kind::ScriptZip { .. } => "script-zip",
+        Kind::Android(s) => s.container.key(),
         Kind::Native => "native",
         Kind::Unknown => "unknown",
     }
 }
 
 fn cmd_recover(args: &Args) -> Result<(), String> {
-    use rekit::recover::{self, java, python, Fidelity, Kind, Writer};
+    use rekit::recover::{self, android, java, python, Fidelity, Kind, Writer};
     use std::path::{Path, PathBuf};
     let json = args.has("--json");
     let path = Path::new(&args.file);
@@ -1731,6 +1740,15 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
     let timeout = std::time::Duration::from_secs(args.num("--timeout")?.unwrap_or(3600).max(1));
     let py_tools = python::Tools::find(args.str("--pycdc"));
     let java_tools = java::Tools::find(args.str("--java-decompiler"));
+    let android_tools = matches!(det.kind, Kind::Android(_))
+        .then(|| {
+            android::Tools::find(
+                args.str("--jadx"),
+                args.str("--apktool"),
+                args.str("--hermes"),
+            )
+        })
+        .unwrap_or_default();
 
     // What each path needs, and whether it's here.
     let needs: Vec<(&str, bool)> = match &det.kind {
@@ -1750,6 +1768,46 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
             ("Java", java_tools.java.is_some()),
             ("Vineflower or CFR", java_tools.decompiler.is_some()),
         ],
+        Kind::Android(scan) => {
+            use android::Framework;
+            let mut v = vec![
+                ("Java", android_tools.java.is_some()),
+                ("jadx", android_tools.jadx.is_some()),
+            ];
+            if matches!(
+                scan.container,
+                android::Container::Apk | android::Container::Bundle
+            ) {
+                v.push(("apktool (optional)", android_tools.apktool.is_some()));
+            }
+            if scan
+                .frameworks
+                .iter()
+                .any(|f| matches!(f, Framework::UnityMono | Framework::Xamarin))
+            {
+                v.push((
+                    "ilspycmd",
+                    decompile::find_ilspy(args.str("--ilspy")).is_ok(),
+                ));
+            }
+            if scan
+                .frameworks
+                .contains(&Framework::ReactNative { hermes: true })
+            {
+                v.push((
+                    "hermes-dec (hbc-decompiler)",
+                    android_tools.hermes.is_some(),
+                ));
+            }
+            if !scan.app_libs.is_empty() && scan.abis.iter().any(|a| a.starts_with("x86")) {
+                v.push((
+                    "decompiler (built-in or Ghidra)",
+                    decompile::builtin::find_engine().is_some()
+                        || decompile::find_ghidra(args.str("--ghidra")).is_ok(),
+                ));
+            }
+            v
+        }
         Kind::Native | Kind::Il2Cpp { .. } => vec![(
             "decompiler (built-in or Ghidra)",
             decompile::builtin::find_engine().is_some()
@@ -1775,7 +1833,7 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
                     .field("what", det.what.clone())
                     .field("language", det.language)
                     .field("fidelity", det.fidelity.key())
-                    .field("explain", det.fidelity.explain())
+                    .field("explain", det.explain())
                     .field("notes", det.notes.clone())
                     .field("needs", needs_json())
                     .build()
@@ -1792,7 +1850,7 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
                 },
                 det.fidelity.key()
             );
-            out!("           {}", det.fidelity.explain());
+            out!("           {}", det.explain());
             for (n, ok) in &needs {
                 out!(
                     "Needs      {n}: {}",
@@ -1983,6 +2041,111 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
             ));
             outcome = Some(o);
         }
+        Kind::Android(scan) => {
+            let r = android::recover(
+                path,
+                &data,
+                &scan,
+                &out_dir,
+                &android_tools,
+                &android::Opts {
+                    all: args.has("--all"),
+                    timeout,
+                },
+            );
+            let mut o = r.outcome;
+            layout = r.layout;
+            let under = if scan.frameworks.contains(&android::Framework::UnityMono) {
+                "unity"
+            } else {
+                "dotnet"
+            };
+            for (name, asm) in &r.dotnet {
+                let res = (|| -> Result<(Json, Vec<String>), String> {
+                    let adata = std::fs::read(asm).map_err(|e| e.to_string())?;
+                    let bin = binary::parse(&adata).map_err(|e| e.to_string())?;
+                    let sub = out_dir.join(under).join(name);
+                    std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+                    let mut a = args.clone();
+                    a.file = asm.to_string_lossy().into_owned();
+                    eprintln!("{name}: decompiling with ILSpy...");
+                    export_into(&a.file, &bin, &adata, &a, &sub, Some("ilspy"))
+                })();
+                match res {
+                    Ok((j, l)) => {
+                        o.items.push(recover::Item {
+                            name: format!("{name}.dll"),
+                            file: format!("{under}/{name}/src"),
+                            status: recover::Status::Ok,
+                            note: "C# project from ILSpy (see its BUILD_REPORT.md)".into(),
+                        });
+                        exports.push(j);
+                        lines.extend(l);
+                    }
+                    Err(e) => o.items.push(recover::Item {
+                        name: format!("{name}.dll"),
+                        file: asm
+                            .strip_prefix(&out_dir)
+                            .unwrap_or(asm)
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                        status: recover::Status::Extracted,
+                        note: format!("not decompiled: {e}"),
+                    }),
+                }
+            }
+            if !r.dotnet.is_empty() && decompile::find_ilspy(args.str("--ilspy")).is_err() {
+                o.next_steps.push(
+                    "Install ilspycmd (`dotnet tool install --global ilspycmd`, needs the .NET SDK) and recover again to turn the .NET assemblies into C#."
+                        .into(),
+                );
+            }
+            for (name, lib) in &r.native {
+                let res = (|| -> Result<(Json, Vec<String>), String> {
+                    let bytes = std::fs::read(lib).map_err(|e| e.to_string())?;
+                    let bin = binary::parse(&bytes).map_err(|e| e.to_string())?;
+                    let sub = lib.with_file_name(format!(
+                        "{}-c",
+                        lib.file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    ));
+                    std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+                    let mut a = args.clone();
+                    a.file = lib.to_string_lossy().into_owned();
+                    eprintln!("{name}: decompiling native code...");
+                    export_into(&a.file, &bin, &bytes, &a, &sub, None)
+                })();
+                let file = lib
+                    .strip_prefix(&out_dir)
+                    .unwrap_or(lib)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                match res {
+                    Ok((j, _)) => {
+                        let n = j.get("functions").and_then(|v| v.as_u64()).unwrap_or(0);
+                        o.items.push(recover::Item {
+                            name: name.clone(),
+                            file: format!("{}-c", file.trim_end_matches(".so")),
+                            status: recover::Status::Ok,
+                            note: format!(
+                                "{n} functions as C (a reconstruction; see its BUILD_REPORT.md)"
+                            ),
+                        });
+                        exports.push(j);
+                    }
+                    Err(e) => o.items.push(recover::Item {
+                        name: name.clone(),
+                        file,
+                        status: recover::Status::Extracted,
+                        note: format!("not decompiled: {e}"),
+                    }),
+                }
+            }
+            o.items.extend(r.library);
+            lines.push(o.summary("source files"));
+            outcome = Some(o);
+        }
         Kind::Unknown | Kind::Il2Cpp { .. } => unreachable!(),
     }
 
@@ -2008,7 +2171,7 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
             .field("what", det.what.clone())
             .field("language", det.language)
             .field("fidelity", det.fidelity.key())
-            .field("explain", det.fidelity.explain())
+            .field("explain", det.explain())
             .field("dir", out_dir.display().to_string())
             .field("report", report_path.display().to_string())
             .field("notes", det.notes.clone())
@@ -2025,11 +2188,7 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
         out!("{}", j.build().pretty());
     } else {
         out!("{}: {}", args.file, det.what);
-        out!(
-            "How close: {} ({})",
-            det.fidelity.key(),
-            det.fidelity.explain()
-        );
+        out!("How close: {} ({})", det.fidelity.key(), det.explain());
         for l in &lines {
             out!("{l}");
         }

@@ -38,6 +38,19 @@ Recover code
   Then open MyGame_src\BUILD_REPORT.md. .NET: "dotnet build" in MyGame_src\src.
   Native: needs a C compiler (LLVM from llvm.org, or MSYS2), then "make run".
 
+  Android apps (.apk, .aab, .xapk, .dex):
+    rekit recover MyApp.apk
+  gives an Android Studio project with the Java source, resources and manifest.
+  It needs Java 11+ and jadx:
+    winget install EclipseAdoptium.Temurin.21.JRE
+    then unzip jadx-<version>.zip (https://github.com/skylot/jadx/releases)
+    into the "tools" folder where rekit is installed (Start menu > rekit >
+    right-click > Open file location), so it is tools\jadx-<version>\...
+  Optional, in the same tools folder: apktool.jar (https://apktool.org) adds
+  smali and a project that rebuilds; React Native apps that use Hermes need
+  "pip install hermes-dec". Unity and Xamarin apps also use ilspycmd (above).
+  "rekit recover MyApp.apk --detect" says which of these it found.
+
 Get help from an AI (Claude Code, Claude Desktop, Cursor, Codex...)
 --------------------------------------------------------------------
   rekit mcp --print-config --root "C:\Games\MyOldGame"

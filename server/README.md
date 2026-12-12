@@ -13,7 +13,9 @@ and HTTPS.
   up on the server, not in Settings. Closing the browser tab stops any
   decompile or export still running.
 - **What's included.** rekit, its built-in C decompiler, ILSpy (.NET → C#),
-  Vineflower (Java), pycdc (Python) and UPX. Full Ghidra isn't included (it's
+  Vineflower (Java), pycdc (Python), UPX, and for Android apps jadx (APK →
+  Java / Android Studio project), apktool (smali, resources) and hermes-dec
+  (React Native Hermes bundles). Full Ghidra isn't included (it's
   over 1 GB); the built-in decompiler covers native code without it.
 
 ## Set it up (about 30 minutes)

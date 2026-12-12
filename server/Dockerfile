@@ -10,6 +10,9 @@ ARG RUST_VERSION=1
 ARG ILSPYCMD_VERSION=9.1.0.7988
 ARG VINEFLOWER_VERSION=1.11.1
 ARG PYCDC_REF=master
+ARG JADX_VERSION=1.5.6
+ARG APKTOOL_VERSION=3.0.3
+ARG HERMES_DEC_VERSION=0.1.8
 
 # ---------------------------------------------------------------- rekit itself
 FROM rust:${RUST_VERSION}-bookworm AS build
@@ -46,14 +49,23 @@ RUN dotnet tool install --tool-path /opt/ilspy ilspycmd --version "$ILSPYCMD_VER
 # Microsoft's .NET runtime image (Ubuntu 24.04) carries what ilspycmd needs.
 FROM mcr.microsoft.com/dotnet/runtime:8.0-noble
 ARG VINEFLOWER_VERSION
+ARG JADX_VERSION
+ARG APKTOOL_VERSION
+ARG HERMES_DEC_VERSION
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      openjdk-17-jre-headless upx-ucl ca-certificates tini \
+      openjdk-17-jre-headless upx-ucl ca-certificates tini python3 python3-venv unzip \
  && rm -rf /var/lib/apt/lists/* \
+ && python3 -m venv /opt/hermes-dec && /opt/hermes-dec/bin/pip install --no-cache-dir "hermes-dec==${HERMES_DEC_VERSION}" \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin rekit \
  && mkdir -p /data && chown rekit:rekit /data
 COPY --from=build /out/ /opt/rekit/
 COPY --from=ilspy /opt/ilspy /opt/ilspy
 ADD --chmod=644 https://github.com/Vineflower/vineflower/releases/download/${VINEFLOWER_VERSION}/vineflower-${VINEFLOWER_VERSION}.jar /opt/rekit/tools/vineflower.jar
+# Android: jadx (APK -> Java, as an Android Studio project) and apktool (smali, resources).
+ADD --chmod=644 https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip /tmp/jadx.zip
+ADD --chmod=644 https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar /opt/rekit/tools/apktool.jar
+RUN unzip -q /tmp/jadx.zip -d /opt/rekit/tools/jadx && rm /tmp/jadx.zip \
+ && chmod 755 /opt/rekit/tools/jadx/bin/jadx
 ENV PATH="/opt/rekit:/opt/ilspy:${PATH}" \
     DOTNET_ROOT=/usr/share/dotnet \
     DOTNET_CLI_TELEMETRY_OPTOUT=1 \
@@ -61,6 +73,9 @@ ENV PATH="/opt/rekit:/opt/ilspy:${PATH}" \
     REKIT_PYCDC=/opt/rekit/tools/pycdc \
     REKIT_PYCDAS=/opt/rekit/tools/pycdas \
     REKIT_JAVA_DECOMPILER=/opt/rekit/tools/vineflower.jar \
+    REKIT_JADX=/opt/rekit/tools/jadx/lib/jadx-${JADX_VERSION}-all.jar \
+    REKIT_APKTOOL=/opt/rekit/tools/apktool.jar \
+    REKIT_HERMES_DECOMPILER=/opt/hermes-dec/bin/hbc-decompiler \
     REKIT_DATA=/data \
     REKIT_BIND=0.0.0.0:8080 \
     REKIT_TRUST_PROXY=1

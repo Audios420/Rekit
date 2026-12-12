@@ -15,7 +15,15 @@ pub const ALLOWED: &[&str] = &[
 
 /// Options that point rekit at a program to run. On a server those are set up
 /// once by whoever installed it (environment variables), never from the page.
-const TOOL_FLAGS: &[&str] = &["--ghidra", "--ilspy", "--pycdc", "--java-decompiler"];
+const TOOL_FLAGS: &[&str] = &[
+    "--ghidra",
+    "--ilspy",
+    "--pycdc",
+    "--java-decompiler",
+    "--jadx",
+    "--apktool",
+    "--hermes",
+];
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Output {

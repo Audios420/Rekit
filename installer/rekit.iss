@@ -79,6 +79,10 @@ Source: "{#RepoDir}\ROADMAP.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "GETTING-STARTED.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
 
+[Dirs]
+; rekit looks here for helper tools: jadx (unzipped), apktool.jar, Vineflower, pycdc.
+Name: "{app}\tools"
+
 [Icons]
 #ifdef HaveDesktop
 Name: "{group}\rekit"; Filename: "{app}\rekit-desktop.exe"; WorkingDir: "{userdocs}"; Comment: "rekit: open a program and take it apart"
