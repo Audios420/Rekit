@@ -1,0 +1,4 @@
+# Files built into rekit with include_str!: keep them byte-for-byte as committed,
+# including on Windows checkouts (core.autocrlf would add CRLF and break tests).
+web/index.html text eol=lf
+src/decompile/*.java text eol=lf
