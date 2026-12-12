@@ -92,6 +92,10 @@
 - [x] The window: "Get the source back" drop zone, File › Recover source…, a Recover button in the workspace
 - [ ] Next: py2exe's main script (PYTHONSCRIPT resource); VB6 forms and P-code; Java compile check; ship pycdc and Vineflower with the installer
 
+## v0.10: first-run help (in progress)
+- [x] Update notice: daily check of GitHub Releases, bar with What's new and Download, Skip this version, Settings toggle and Check now (notify only)
+- [x] Getting-started tour on first launch (Start, then workspace on the first file), replay from Help
+
 ## Later
 - [ ] Code-sign the Windows build (removes the SmartScreen warning)
 - [ ] Mach-O parsing (headers, segments, symbols, dyld imports)

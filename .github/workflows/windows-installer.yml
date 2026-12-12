@@ -17,6 +17,9 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    env:
+      # The window checks this repo's Releases once a day for a newer version (notify only).
+      REKIT_UPDATE_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
 
