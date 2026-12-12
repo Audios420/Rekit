@@ -18,7 +18,7 @@ use tauri::{Emitter, Manager};
 /// rekit commands the window may run. Nothing else is reachable from the UI.
 const ALLOWED: &[&str] = &[
     "version", "info", "sections", "imports", "symbols", "strings", "functions", "disasm", "xrefs",
-    "callgraph", "cfg", "hexdump", "decompile", "rename", "comment", "notes", "export",
+    "callgraph", "cfg", "hexdump", "decompile", "rename", "comment", "notes", "export", "recover",
 ];
 
 #[derive(Serialize)]

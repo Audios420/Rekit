@@ -45,6 +45,17 @@ input, textarea { font: inherit; color: var(--text); }
 .start-head h1 { margin: 0 0 10px; font-size: 38px; line-height: 1.15; font-weight: 700; color: var(--text-hi); letter-spacing: -.01em; }
 .start-head p { margin: 0; font-size: 16px; max-width: 640px; }
 .start-row { display: flex; flex-wrap: wrap; gap: 24px; }
+.drops { flex: 2 1 560px; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; align-content: start; }
+.drops .dropzone { min-height: 230px; }
+.drops-foot { grid-column: 1 / -1; text-align: center; }
+.fidelity { border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; background: var(--panel); display: flex; flex-direction: column; gap: 6px; }
+.fidelity b { color: var(--text-hi); font-weight: 600; }
+.needs { display: flex; flex-direction: column; gap: 4px; }
+.rec-counts { display: flex; flex-wrap: wrap; gap: 8px; }
+.rec-list { max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+.rec-row { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 12px; }
+.rec-row:last-child { border-bottom: 0; }
+.rec-row .dt { grid-column: 1 / -1; color: var(--muted); }
 .dropzone { flex: 2 1 460px; min-height: 260px; border: 1.5px dashed #2d6fc0; border-radius: 14px; background: #0d131a; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 32px; text-align: center; color: var(--text); }
 .dropzone:hover, .dropzone.over { background: #10182200; background: #101b28; border-color: var(--blue); }
 .drop-title { font-size: 20px; font-weight: 600; color: var(--text-hi); }
