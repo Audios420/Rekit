@@ -79,6 +79,17 @@
 - [x] x86/x64 SLEIGH specs compiled with Ghidra's SLEIGH compiler; Apache 2.0 notices shipped
 - [ ] Next: prototypes for common Windows/libc imports; ARM specs; jump-table hints from rekit's own analysis
 
+## v0.10: get the source back (in progress)
+- [x] `rekit recover FILE`: detect the file type and take the right path to its source; `--detect` to only look
+- [x] .NET and Unity (Mono) through ILSpy; native code through `export`; UPX unpacked first when `upx` is installed
+- [x] Python: PyInstaller (CArchive + PYZ; checked with PyInstaller 6 on Python 3.8 and 3.13, older layouts read but untested), py2exe zips, single .pyc; uncompyle6 / decompyle3 / pycdc
+- [x] Python: recompile check with the matching Python marks each module "verified" when the bytecode is identical
+- [x] Java: .jar, .class and jars wrapped in an .exe, through Vineflower or CFR
+- [x] Scripts packed into an .exe or zip (LÖVE, Lua, JS...): extracted as the original files
+- [x] RECOVERY.md with how close the result is, per-module results and next steps
+- [x] The window: "Get the source back" drop zone, File › Recover source…, a Recover button in the workspace
+- [ ] Next: py2exe's main script (PYTHONSCRIPT resource); VB6 forms and P-code; Java compile check; ship pycdc and Vineflower with the installer
+
 ## v0.10: Explain with Claude (in progress)
 - [x] Explain button in the window's inspector: summary, suggested name, function comment, instruction comments
 - [x] Tick, edit and apply suggestions through `rename` / `comment`; replaced comments are shown first and left unticked
