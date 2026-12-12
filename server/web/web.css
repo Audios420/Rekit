@@ -22,3 +22,74 @@
 .web-names { display: flex; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .web-log { max-height: 300px; overflow: auto; background: var(--bg-code); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 0; white-space: pre-wrap; word-break: break-all; }
 .web-badge { display: inline-block; min-width: 16px; padding: 0 5px; border-radius: 999px; background: var(--blue); color: #06121f; font-size: 11px; font-weight: 700; text-align: center; }
+
+/* ------------------------------------------------------------ phones and narrow windows
+   The desktop window is laid out for a wide screen: three panes side by side and
+   bars of a fixed height. On a phone the page scrolls as a whole instead, and the
+   panes stack: list, code, then the inspector. */
+/* Bars keep their full height: with flex-shrink they were squeezed to their
+   min-height and wrapped rows (menus, Go to) were drawn over what's below. */
+body.web .menubar, body.web .update-bar, body.web .filetabs, body.web .filestrip,
+body.web .viewbar, body.web .log, body.web .statusbar { flex-shrink: 0; }
+
+@media (max-width: 760px) {
+  body.web { height: auto; min-height: 100%; -webkit-text-size-adjust: 100%; }
+  html:has(body.web) { height: auto; }
+  body.web #app { height: auto; min-height: 100vh; min-height: 100dvh; }
+  body.web .screen { flex: 1 0 auto; }
+
+  /* menu bar: brand, menus and Sign out on top, Go to on its own row */
+  body.web .menubar { gap: 4px 8px; padding: 6px 8px calc(6px); padding-top: max(6px, env(safe-area-inset-top)); }
+  body.web .menubar > .grow { display: none; }
+  /* row 1: rekit, then Files, Runs and Sign out; row 2: the menus; row 3: Go to */
+  body.web .brand { margin-right: auto; }
+  body.web .web-signout { order: 1; margin-left: 0; }
+  body.web .menus { flex: 1 1 100%; flex-wrap: wrap; order: 2; margin-left: -6px; }
+  body.web .menu-btn { padding: 8px 9px; }
+  body.web .goto { order: 3; flex: 1 1 100%; min-width: 0; min-height: 36px; }
+  body.web .goto .kbd, body.web .menu-list .kbd { display: none; }
+  body.web .menu-list { max-width: calc(100vw - 16px); }
+  body.web .menu:last-child .menu-list { left: auto; right: 0; }
+  body.web .update-bar { flex-wrap: wrap; gap: 6px 10px; }
+
+  /* iOS zooms into any field with text smaller than 16px */
+  body.web input, body.web textarea, body.web select { font-size: 16px; }
+
+  /* start screen */
+  body.web .start-wrap { padding: 24px 14px; gap: 24px; }
+  body.web .start-head h1 { font-size: 26px; }
+  body.web .start-head p { font-size: 14px; }
+  body.web .drops { flex-basis: 100%; grid-template-columns: 1fr; }
+  body.web .drops .dropzone { min-height: 150px; padding: 20px; }
+  body.web .recent { flex-basis: 100%; }
+
+  /* workspace: the panes stack */
+  body.web .filestrip { padding: 10px; }
+  body.web .filestrip > .grow { flex-basis: 100%; height: 0; }
+  body.web .panes { flex-direction: column; flex: 0 0 auto; }
+  body.web .nav { flex: 0 0 auto; height: 46vh; height: 46dvh; border-right: 0; border-bottom: 1px solid var(--line); }
+  body.web .center { flex: 0 0 auto; height: 78vh; height: 78dvh; border-right: 0; border-bottom: 1px solid var(--line); }
+  body.web .inspector { flex: 0 0 auto; overflow: visible; }
+  body.web .viewbar { overflow-x: auto; scrollbar-width: none; }
+  body.web .viewbar #view-title { display: none; }
+  body.web .tabs button { white-space: nowrap; }
+  body.web .log { --log-h: 110px; }
+  body.web .job-last { max-width: 40vw; }
+  body.web .statusbar { padding-bottom: max(6px, env(safe-area-inset-bottom)); }
+  body.web .gbar { flex-wrap: wrap; }
+
+  /* dialogs and messages */
+  body.web .overlay { padding: 12px 8px; }
+  body.web .dialog-head { padding: 12px 14px; flex-wrap: wrap; }
+  body.web .dialog-body { padding: 14px; gap: 14px; }
+  body.web .dialog-body .col { flex-basis: 100%; }
+  body.web .dialog-body > *, body.web .field, body.web .row2 > * { min-width: 0; }
+  body.web .select { width: 100%; min-width: 0; }
+  body.web .dialog-body .row2 { flex-wrap: wrap; }
+  body.web .dialog-body .row2 > input { flex: 1 1 100%; }
+  body.web .dialog-body .row2 > .field { flex: 1 1 100%; }
+  body.web .dialog-foot { padding: 12px 14px; flex-wrap: wrap; }
+  body.web .web-panel .dialog-body { max-height: none; }
+  body.web .toast { left: 8px; right: 8px; max-width: none; bottom: max(12px, env(safe-area-inset-bottom)); }
+  body.web .web-upload { bottom: max(12px, env(safe-area-inset-bottom)); width: calc(100vw - 16px); max-width: none; }
+}

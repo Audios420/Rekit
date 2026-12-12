@@ -33,6 +33,9 @@ const releasesUrl = (repo) => `https://github.com/${repo}/releases`;
 // Ask GitHub for the newest release. manual: from "Check now" / Help, so always
 // ask and always say what happened; otherwise at most once a day, and quietly.
 async function checkUpdates(manual) {
+  // The web version (server/) is updated by its server, not from GitHub
+  // releases: Help › Check for updates asks the server's updater instead.
+  if (window.REKIT_WEB) { if (manual && window.rekitWebCheckUpdates) window.rekitWebCheckUpdates(); return; }
   const { version, update_repo: repo } = await appInfo();
   if (!repo) {
     if (manual) toast('This copy of rekit wasn\'t built from a GitHub repo, so it has nowhere to check for updates. Builds made by GitHub Actions, or by build.ps1 in a clone of the repo, can check.');
