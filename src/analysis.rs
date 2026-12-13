@@ -414,7 +414,7 @@ impl Engine<'_> {
             .bin
             .sections
             .iter()
-            .find(|s| s.executable && s.size > 0 && addr >= s.addr && addr < s.addr + s.size)?;
+            .find(|s| s.executable && s.size > 0 && addr >= s.addr && addr - s.addr < s.size)?;
         let off = (sec.offset + (addr - sec.addr)) as usize;
         let end = ((sec.offset + sec.size) as usize)
             .min(self.data.len())
@@ -806,7 +806,7 @@ impl Engine<'_> {
             .filter(|s| s.executable && s.size > 0)
         {
             let start = s.offset as usize;
-            let end = ((s.offset + s.size) as usize).min(self.data.len());
+            let end = (s.offset.saturating_add(s.size) as usize).min(self.data.len());
             let Some(bytes) = self.data.get(start..end) else {
                 continue;
             };
@@ -816,7 +816,8 @@ impl Engine<'_> {
                 if !after_gap || !pats.iter().any(|p| bytes[i..].starts_with(p)) {
                     continue;
                 }
-                let addr = s.addr + i as u64;
+                // A hostile file can put a section at the very top of the address space.
+                let Some(addr) = s.addr.checked_add(i as u64) else { break };
                 if !self.known.contains(&addr) && !self.a.owner.contains_key(&addr) {
                     out.push(addr);
                     if out.len() >= 100_000 {
@@ -921,7 +922,7 @@ pub fn resolve_query(bin: &Binary, data: &[u8], an: &Analysis, query: &str) -> V
     if let Some(s) = bin.symbol_named(query) {
         return vec![Target {
             start: s.addr,
-            end: s.addr + s.size.max(1),
+            end: s.addr.saturating_add(s.size.max(1)),
             label: format!("symbol {}", s.name),
         }];
     }

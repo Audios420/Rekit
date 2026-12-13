@@ -112,3 +112,18 @@ fn json_parser_survives_mutations() {
         }
     }
 }
+
+/// Inputs the cargo-fuzz targets once crashed on (tests/data/fuzz-crash-*.bin).
+#[test]
+fn fuzz_crashes_stay_fixed() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let mut n = 0;
+    for e in std::fs::read_dir(&dir).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("fuzz-crash-") && name.ends_with(".bin") {
+            run(&std::fs::read(e.path()).unwrap());
+            n += 1;
+        }
+    }
+    assert!(n > 0);
+}
