@@ -113,6 +113,21 @@ The installer adds **rekit** to the Start menu: a desktop window over the same e
   Fable can be picked there. Only when you click it, the function's decompiled C,
   disassembly and the names of its callers and callees go to Anthropic; nothing else
   leaves the computer.
+- **Clean up / Make it build with Claude** (File › Improve source with Claude…, or the
+  button after Export source or Recover source): Claude works through a whole recovered
+  source folder. *Clean up* renames functions, globals and variables across the project,
+  adds comments and makes decompiled code read like source. *Make it build* runs the build
+  check, fixes the errors in the source and repeats until it builds or only unfixable
+  errors are left. Before it starts you see an **estimated cost** (a range, from the size of
+  the source, for each model) and set a **spend cap**: the run stops before a request that
+  could take it past the cap, and the dialog shows what it has cost so far. Claude works on a
+  copy (`NAME-ai-cleanup` / `NAME-ai-build` next to the folder) and writes `AI_REPORT.md`
+  there: its summary, every rename and changed file, the cost, and the build before and
+  after. It has a few tools rekit gives it (list, read, search, edit files, rename a symbol
+  everywhere, run the build check) and can't run commands of its own; build files
+  (Makefile, .csproj...) can't be changed by it. The build check is the C compiler on each
+  file (gcc or clang; on Windows install LLVM for clang), `dotnet build` for C#, Python's
+  compiler for .py files, or javac. The source folder you pick goes to Anthropic.
 
 - **First launch:** a short tour (four tips on Start, four more when you open your first
   file). Esc skips it; Help › Getting-started tour shows it again.
@@ -125,9 +140,11 @@ The installer adds **rekit** to the Start menu: a desktop window over the same e
 
 It's a Tauri app in `desktop/` (HTML/CSS/JS in `desktop/ui/`), and it runs the `rekit`
 program next to it with `--json` for everything, so the window and the command line always
-agree. Explain is the one part that isn't a rekit command: `desktop/src/ai.rs` calls the
-Anthropic Messages API from the Rust side (the page never sees the key), and its tests run
-against a fake API server (`cd desktop && cargo test`). Build: `cd desktop && cargo build --release` (Windows needs WebView2, built into
+agree. The AI features are the parts that aren't rekit commands: `desktop/src/ai.rs`
+(Explain) and `desktop/src/agent_core.rs` (Clean up / Make it build: the tool loop, the
+build check, prices and the cost estimate) call the Anthropic Messages API from the Rust
+side (the page never sees the key), and their tests run against a fake API server
+(`cd desktop && cargo test`). Build: `cd desktop && cargo build --release` (Windows needs WebView2, built into
 Windows 11; Linux needs the webkit2gtk packages Tauri lists).
 
 ## Web page on localhost

@@ -10,9 +10,9 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 const API_URL: &str = "https://api.anthropic.com/v1/messages";
-const API_VERSION: &str = "2026-10-21";
+pub const API_VERSION: &str = "2026-10-21";
 /// Lets a declined request be retried on Anthropic's recommended fallback model.
-const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
 /// Caps on what is sent, so one huge function can't run up a big bill.
@@ -286,7 +286,7 @@ fn parse_addr(s: &str) -> Option<u64> {
     u64::from_str_radix(h, 16).ok()
 }
 
-fn api_url() -> String {
+pub fn api_url() -> String {
     std::env::var("REKIT_ANTHROPIC_URL").unwrap_or_else(|_| API_URL.to_string())
 }
 
@@ -320,6 +320,9 @@ pub async fn explain_with_key(key: &str, context: &FnContext, options: &AiOption
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Tests that point REKIT_ANTHROPIC_URL at a fake server take turns.
+    pub(crate) static FAKE_API: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     pub(crate) fn ctx() -> FnContext {
         FnContext {

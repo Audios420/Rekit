@@ -1,6 +1,7 @@
 // rekit in a browser: the server's Runs and Files, and Automatic on the server.
 // Loaded after app.js, so it can use the window's own helpers (act, openMany,
-// startRecover, toast, logAppend, renderAuto, A, nativeArgs, toolArgs).
+// startRecover, toast, logAppend, renderAuto, A, nativeArgs, toolArgs, and
+// G / openAgent / agentLine / agentUsage / renderAgent for the AI runs).
 'use strict';
 
 (() => {
@@ -44,14 +45,18 @@
       const [st, cls] = STATE[j.state] || [j.state, ''];
       const files = j.kind === 'automatic' && j.files?.length
         ? `<div class="web-files">${j.files.map((f) => `<span class="small"><span class="mono">${h(fileName(f.path))}</span> <span class="muted">${h(f.status)}${f.detail ? ` · ${h(f.detail)}` : ''}</span></span>`).join('')}</div>` : '';
+      const canImprove = j.kind === 'command' && j.state === 'done' && j.out && /^(Exporting|Recovering)/.test(j.label);
       const actions = [
         `<button class="link" data-log="${j.id}">${openLogs.has(j.id) ? 'Hide log' : 'Log'}</button>`,
+        j.kind === 'agent' ? `<button class="link" data-agent="${j.id}">${j.state === 'running' ? 'Show progress' : 'Show result'}</button>` : '',
+        canImprove ? `<button class="link" data-improve="${h(j.out)}">Improve with Claude…</button>` : '',
         j.state === 'running' ? `<button class="link" data-cancel="${j.id}">Cancel</button>` : '',
         j.kind === 'automatic' && j.state === 'running' ? `<button class="link" data-show="${j.id}">Show in Automatic</button>` : '',
         j.file ? `<button class="link" data-openfile="${h(j.file)}">Open ${h(fileName(j.file))}</button>` : '',
         j.out && j.state !== 'running' ? `<button class="link" data-dl="${h(j.out)}">Download results (.zip)</button>` : '',
       ].join('');
       return `<div class="web-run"><div class="web-run-top"><span class="chip ${cls}">${j.state === 'running' ? '<span class="spinner tiny"></span> ' : ''}${h(st)}</span><b>${h(j.label)}</b><span class="grow"></span><span class="muted small">${h(fmtTime(j.started))} · ${h(fmtDur(j.started, j.ended))}</span></div>`
+        + (j.usage ? `<div class="small"><span class="chip chip-blue">$${(j.usage.cost_usd || 0).toFixed(2)} of $${(j.usage.cap_usd || 0).toFixed(2)}</span></div>` : '')
         + (j.error ? `<div class="small bad">${h(j.error)}</div>` : j.last ? `<div class="small muted mono web-last">${h(j.last)}</div>` : '')
         + files + `<div class="web-actions">${actions}</div><div data-logbox="${j.id}"></div></div>`;
     }).join('');
@@ -64,6 +69,8 @@
     body.querySelectorAll('[data-dl]').forEach((b) => { b.onclick = () => download(b.dataset.dl); });
     body.querySelectorAll('[data-openfile]').forEach((b) => { b.onclick = () => { runs.hidden = true; openMany([b.dataset.openfile]); }; });
     body.querySelectorAll('[data-show]').forEach((b) => { b.onclick = () => { runs.hidden = true; showAuto(+b.dataset.show); }; });
+    body.querySelectorAll('[data-agent]').forEach((b) => { b.onclick = () => { runs.hidden = true; showAgent(+b.dataset.agent); }; });
+    body.querySelectorAll('[data-improve]').forEach((b) => { b.onclick = () => { runs.hidden = true; openAgent(b.dataset.improve); }; });
   }
 
   async function toggleLog(id) {
@@ -206,6 +213,93 @@
       };
     });
   }
+
+  // ---------------------------------------------------------- Clean up / Make it build on the server
+  // The run is a job on the server (it keeps going when the tab closes); this
+  // follows its log and cost and hands back what it found at the end.
+  let agentJob = null;
+  let agentFollow = 0;
+  async function followAgent(id, from = 0) {
+    const me = ++agentFollow;
+    let next = from;
+    for (;;) {
+      if (me !== agentFollow) throw new Error('Followed somewhere else.');
+      let r;
+      try { r = await call('job_log', { id, from: next }); } catch (e) {
+        if (/no longer kept/.test(String(e))) throw new Error(String(e));
+        await new Promise((res) => setTimeout(res, 3000));
+        continue;
+      }
+      next = r.next;
+      r.lines.forEach((l) => agentLine(l));
+      if (r.job.usage) agentUsage(r.job.usage);
+      if (r.job.state !== 'running') {
+        refreshRuns();
+        let o = null;
+        try { o = JSON.parse(r.result?.stdout || 'null'); } catch { /* not JSON */ }
+        if (o && o.stopped) return o;
+        if (r.job.state === 'cancelled' || r.job.state === 'interrupted') return { stopped: 'cancelled', summary: r.job.state === 'interrupted' ? 'The server restarted during the run.' : '', usage: r.job.usage, dir: r.job.out };
+        throw new Error((o && o.error) || r.job.error || 'The run failed.');
+      }
+      await new Promise((res) => setTimeout(res, 1000));
+    }
+  }
+
+  window.rekitWebAgent = {
+    async start(dir, options) {
+      const r = await call('agent_start', { dir, options });
+      agentJob = r.job.id;
+      toast('Claude is working on the server. You can close this tab; it keeps going, and Runs shows how it\'s doing.');
+      refreshRuns();
+      return followAgent(agentJob);
+    },
+    cancel() { if (agentJob) call('job_cancel', { id: agentJob }).catch(() => {}); },
+  };
+
+  // From Runs: a run still going (follow it) or finished (show what it did).
+  async function showAgent(id) {
+    let r;
+    try { r = await call('job_log', { id, from: 0 }); } catch (e) { toast(h(e)); return; }
+    const a = r.job.agent || {};
+    if (G.running) { toast('Another Claude run is showing. Wait for it to finish.'); return; }
+    G.dir = a.source || G.dir; G.mode = a.mode || G.mode; G.model = a.model || G.model; G.lines = []; G.usage = r.job.usage;
+    agentJob = id;
+    if (r.job.state === 'running') {
+      G.running = true; G.result = null;
+      document.getElementById('agent').hidden = false;
+      renderAgent();
+      try { G.result = await followAgent(id); } catch (e) { G.result = { stopped: 'error', error: String(e.message || e), usage: G.usage }; }
+      G.running = false;
+      renderAgent();
+      return;
+    }
+    G.lines = r.lines.slice();
+    let o = null;
+    try { o = JSON.parse(r.result?.stdout || 'null'); } catch { /* not JSON */ }
+    G.result = o && o.stopped ? o : { stopped: r.job.state === 'cancelled' ? 'cancelled' : 'error', error: r.job.error || (o && o.error) || '', usage: r.job.usage, dir: r.job.out };
+    document.getElementById('agent').hidden = false;
+    renderAgent();
+  }
+
+  // "Choose folder": the source folders already on the server.
+  const pick = dialog('web-pick', 'Pick a source folder');
+  window.rekitWebPickSource = () => new Promise(async (resolve) => {
+    const body = document.getElementById('web-pick-body');
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; pick.hidden = true; obs.disconnect(); resolve(v); };
+    const obs = new MutationObserver(() => { if (pick.hidden) finish(null); });
+    obs.observe(pick, { attributes: true, attributeFilter: ['hidden'] });
+    body.innerHTML = '<div class="more"><span class="spinner"></span>Loading…</div>';
+    pick.hidden = false;
+    let l;
+    try { l = await call('files_list', {}); } catch (e) { body.innerHTML = `<p class="bad">${h(e)}</p>`; return; }
+    const dirs = [];
+    for (const it of l.items) for (const e of it.entries) if (e.dir) dirs.push({ path: e.path, name: e.name, kind: it.kind, modified: it.modified });
+    document.getElementById('web-pick-sub').textContent = 'Exports, recovered source and Automatic results';
+    if (!dirs.length) { body.innerHTML = '<p class="muted">No source folders yet. Export source or Recover source first; their folders show up here.</p>'; return; }
+    body.innerHTML = dirs.map((d, i) => `<div class="web-run"><div class="web-run-top"><span class="chip">${KIND[d.kind] || h(d.kind)}</span><span class="mono">${h(d.name)}/</span><span class="grow"></span><span class="muted small">${h(fmtTime(d.modified))}</span><button class="primary sm" data-pick="${i}">Use</button></div></div>`).join('');
+    body.querySelectorAll('[data-pick]').forEach((b) => { b.onclick = () => finish(dirs[+b.dataset.pick].path); });
+  });
 
   // ---------------------------------------------------------- buttons, start-up
   document.addEventListener('DOMContentLoaded', () => {

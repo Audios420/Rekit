@@ -23,6 +23,7 @@
           <button role="menuitem" data-act="open">Open…<span class="kbd">Ctrl O</span></button>
           <button role="menuitem" data-act="recover">Recover source…</button>
           <button role="menuitem" data-act="export" data-needs-file>Export source…</button>
+          <button role="menuitem" data-act="agent">Improve source with Claude…</button>
           <button role="menuitem" data-act="close" data-needs-file>Close tab<span class="kbd">Ctrl W</span></button>
         </div>
       </div>
@@ -240,6 +241,7 @@
       <div class="grow"></div>
       <button class="secondary" id="rec-open" hidden>Open folder</button>
       <button class="secondary" id="rec-where">Choose folder…</button>
+      <button class="secondary" id="rec-agent" hidden>Improve with Claude…</button>
       <button class="primary" id="rec-run">Recover</button>
     </div>
   </div>
@@ -274,7 +276,7 @@
         <span class="muted small" id="set-updates-note">Only asks GitHub which release is newest; no files or data are sent. rekit tells you about a new version and links to it, and never installs anything by itself.</span>
       </div>
       <p class="muted small" id="set-found"></p>
-      <h2 class="label set-sec">AI (EXPLAIN BUTTON)</h2>
+      <h2 class="label set-sec">AI (EXPLAIN, CLEAN UP, MAKE IT BUILD)</h2>
       <label class="field">Anthropic API key
         <span class="row2"><input id="set-key" class="mono" type="password" placeholder="sk-ant-…" autocomplete="off" spellcheck="false"><button class="secondary" id="set-key-save">Save key</button><button class="secondary" id="set-key-clear">Remove</button></span>
       </label>
@@ -296,7 +298,10 @@
           </select>
         </label>
       </div>
-      <p class="muted small">Explain sends the function's decompiled code, disassembly and the names of its callers and callees to Anthropic, only when you click it. Your key is kept in Windows Credential Manager, not in your project files. Get a key at console.anthropic.com.</p>
+      <label class="field">Spend cap for each Clean up or Make it build run (US dollars)
+        <span class="row2"><input id="set-agent-cap" class="mono cap-input" type="number" min="0.5" max="1000" step="0.5" value="10"><span class="muted small">A run stops before it could spend more. You can change it for each run too.</span></span>
+      </label>
+      <p class="muted small">Explain sends the function's decompiled code, disassembly and the names of its callers and callees to Anthropic, only when you click it. Clean up and Make it build send the source folder you pick. Your key is kept in Windows Credential Manager, not in your project files. Get a key at console.anthropic.com.</p>
     </div>
     <div class="dialog-foot">
       <div class="grow"></div>
@@ -322,6 +327,28 @@
       <div class="grow"></div>
       <button class="secondary" data-act="explain-close">Close</button>
       <button class="primary" id="ex-apply" disabled>Apply selected</button>
+    </div>
+  </div>
+</div>
+
+<!-- CLEAN UP / MAKE IT BUILD (Claude works through a source folder) -->
+<div id="agent" class="overlay" hidden>
+  <div class="dialog agent" role="dialog" aria-modal="true" aria-labelledby="ag-title">
+    <div class="dialog-head">
+      <h1 id="ag-title">Improve source with Claude</h1>
+      <span class="chip chip-blue" id="ag-state" hidden></span>
+      <div class="grow"></div>
+      <button class="icon-btn" data-act="agent-close" aria-label="Close">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="dialog-body column" id="ag-body"></div>
+    <div class="dialog-foot">
+      <span class="muted small" id="ag-foot"></span>
+      <div class="grow"></div>
+      <button class="secondary" id="ag-open" hidden>Open folder</button>
+      <button class="secondary" data-act="agent-close" id="ag-close">Close</button>
+      <button class="primary" id="ag-run" disabled>Start</button>
     </div>
   </div>
 </div>
