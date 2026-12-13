@@ -2,6 +2,7 @@
 
 pub mod eh_frame;
 pub mod elf;
+pub mod mz;
 pub mod pe;
 
 use crate::json::{hex, Json};
@@ -59,6 +60,12 @@ pub enum Format {
     Pe,
     Elf,
     MachO,
+    /// A plain MS-DOS program.
+    Mz,
+    /// 16-bit Windows / OS/2 (New Executable).
+    Ne,
+    /// 32-bit DOS extender, VxD or OS/2 (Linear Executable, LE or LX).
+    Le,
     Unknown,
 }
 
@@ -68,6 +75,9 @@ impl fmt::Display for Format {
             Format::Pe => "PE",
             Format::Elf => "ELF",
             Format::MachO => "Mach-O",
+            Format::Mz => "MS-DOS",
+            Format::Ne => "NE",
+            Format::Le => "LE",
             Format::Unknown => "unknown",
         })
     }
@@ -75,6 +85,8 @@ impl fmt::Display for Format {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
+    /// 16-bit x86 (real mode DOS, 16-bit Windows). Addresses are segment << 16 | offset.
+    X86_16,
     X86,
     X86_64,
     Arm,
@@ -86,6 +98,7 @@ impl Arch {
     /// Bitness for the x86 disassembler, if this is an x86 target.
     pub fn x86_bitness(self) -> Option<u32> {
         match self {
+            Arch::X86_16 => Some(16),
             Arch::X86 => Some(32),
             Arch::X86_64 => Some(64),
             _ => None,
@@ -96,6 +109,7 @@ impl Arch {
 impl fmt::Display for Arch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Arch::X86_16 => f.write_str("x86 (16-bit)"),
             Arch::X86 => f.write_str("x86"),
             Arch::X86_64 => f.write_str("x86-64"),
             Arch::Arm => f.write_str("ARM"),
@@ -198,6 +212,18 @@ pub struct Binary {
     /// Problems hit while parsing. Parsing keeps going where it safely can.
     pub warnings: Vec<String>,
     pub file_size: u64,
+    /// 16-bit code: where the program's data segment (DGROUP) starts, so
+    /// `[0x1234]` can be read as DS:1234.
+    pub data_seg: Option<u64>,
+    /// Places the loader patches (NE relocations): address -> what goes there,
+    /// "KERNEL.InitTask" or "0002:0010".
+    pub fixups: std::collections::BTreeMap<u64, String>,
+    /// 16-bit words the loader writes before the program runs (DOS
+    /// relocations, NE fixups): (address, value), in this file's addresses.
+    pub patches: Vec<(u64, u16)>,
+    /// Made-up addresses standing for imported functions that 16-bit code
+    /// calls directly (NE far calls): (address, "KERNEL.InitTask").
+    pub stubs: Vec<(u64, String)>,
 }
 
 impl Binary {
@@ -218,6 +244,10 @@ impl Binary {
             notes: Vec::new(),
             warnings: Vec::new(),
             file_size,
+            data_seg: None,
+            fixups: Default::default(),
+            patches: Vec::new(),
+            stubs: Vec::new(),
         }
     }
 
@@ -304,9 +334,9 @@ impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ParseError::TooSmall => f.write_str("file is too small to be an executable"),
-            ParseError::Unrecognized => {
-                f.write_str("not a recognized executable format (PE, ELF or Mach-O)")
-            }
+            ParseError::Unrecognized => f.write_str(
+                "not a recognized executable format (PE, MS-DOS, NE, LE, ELF or Mach-O)",
+            ),
             ParseError::Malformed(m) => write!(f, "malformed file: {m}"),
         }
     }
@@ -322,7 +352,7 @@ impl From<crate::reader::ReadError> for ParseError {
 
 pub fn detect(data: &[u8]) -> Format {
     match data {
-        [b'M', b'Z', ..] => Format::Pe,
+        [b'M', b'Z', ..] | [b'Z', b'M', ..] => Format::Pe,
         [0x7f, b'E', b'L', b'F', ..] => Format::Elf,
         [0xfe, 0xed, 0xfa, 0xce | 0xcf, ..]
         | [0xce | 0xcf, 0xfa, 0xed, 0xfe, ..]
@@ -337,7 +367,13 @@ pub fn parse(data: &[u8]) -> Result<Binary, ParseError> {
         return Err(ParseError::TooSmall);
     }
     match detect(data) {
-        Format::Pe => pe::parse(data),
+        Format::Pe => match mz::new_header(data) {
+            (mz::NewHeader::Pe, _) => pe::parse(data),
+            (mz::NewHeader::Ne, at) => mz::parse_ne(data, at),
+            (mz::NewHeader::Le, at) => mz::parse_le(data, at, false),
+            (mz::NewHeader::Lx, at) => mz::parse_le(data, at, true),
+            (mz::NewHeader::None, _) => mz::parse_dos(data),
+        },
         Format::Elf => elf::parse(data),
         Format::MachO => {
             let mut b = Binary::empty(Format::MachO, data.len() as u64);
@@ -345,6 +381,6 @@ pub fn parse(data: &[u8]) -> Result<Binary, ParseError> {
                 .push("Mach-O detected; detailed parsing is on the roadmap (v0.2)".into());
             Ok(b)
         }
-        Format::Unknown => Err(ParseError::Unrecognized),
+        Format::Mz | Format::Ne | Format::Le | Format::Unknown => Err(ParseError::Unrecognized),
     }
 }

@@ -98,6 +98,9 @@ pub enum Kind {
     },
     /// An Android app (.apk, .aab, .xapk/.apks, .dex).
     Android(Box<android::Scan>),
+    /// An installer or archive (Inno Setup, NSIS, .7z, .cab, .msi, self-extractors):
+    /// the program is inside it.
+    Installer(Box<crate::installer::Found>),
     /// Machine code (C, C++, VB6 native, Delphi, Go...).
     Native,
     Unknown,
@@ -118,6 +121,10 @@ pub struct Detected {
 impl Detected {
     /// What the fidelity means for this file.
     pub fn explain(&self) -> &'static str {
+        if matches!(self.kind, Kind::Installer(_)) && self.language == "files inside" {
+            return "An installer: the program is packed inside it. Recover unpacks it and then recovers \
+                    the main program, so how close the source gets depends on what that program was made with.";
+        }
         if let Kind::Android(s) = &self.kind {
             if self.fidelity == Fidelity::Reconstruction {
                 if let Some(e) = s.explain() {
@@ -186,6 +193,11 @@ fn zip_contents(z: &Zip) -> Option<(Kind, String)> {
         ));
     }
     None
+}
+
+/// Does this zip hold code rekit recovers from directly (a jar, Python, scripts)?
+pub fn zip_has_code(z: &Zip) -> bool {
+    zip_contents(z).is_some()
 }
 
 /// What to tell people about a zip that isn't a jar or scripts: usually a
@@ -368,11 +380,17 @@ pub fn detect(path: &Path, data: &[u8]) -> Detected {
             _ => d(Kind::Unknown, zip_without_code(data), "", Fidelity::None),
         };
     }
+    if !data.starts_with(b"MZ") && !data.starts_with(b"ZM") {
+        if let Some(found) = crate::installer::identify(data) {
+            return installer_detected(found);
+        }
+    }
     let bin: Binary = match binary::parse(data) {
         Ok(b) => b,
         Err(_) => return d(
             Kind::Unknown,
-            "not a program rekit recognizes (expected .exe, .dll, ELF, .apk, .jar, .class, .pyc or .zip)"
+            "not a program rekit recognizes (expected .exe, .dll, .com, ELF, .apk, .jar, .class, .pyc, .zip, \
+             an installer or an archive)"
                 .into(),
             "",
             Fidelity::None,
@@ -452,6 +470,11 @@ fn detect_program(path: &Path, data: &[u8], bin: &Binary) -> Detected {
             ],
         };
     }
+    if matches!(bin.format, binary::Format::Pe | binary::Format::Mz) {
+        if let Some(found) = crate::installer::identify(data) {
+            return installer_detected(found);
+        }
+    }
     if let Ok(z) = Zip::open(data) {
         if z.start > 0 {
             match zip_contents(&z) {
@@ -489,12 +512,75 @@ fn detect_program(path: &Path, data: &[u8], bin: &Binary) -> Detected {
             }
         }
     }
+    let mut notes = Vec::new();
+    let what = match bin.format {
+        binary::Format::Mz => {
+            notes.extend(bin.notes.iter().skip(2).cloned());
+            notes.push(old_installer_hint(path));
+            notes.retain(|n| !n.is_empty());
+            "MS-DOS program (16-bit real mode)".to_string()
+        }
+        binary::Format::Ne | binary::Format::Le => {
+            notes.push(old_installer_hint(path));
+            notes.retain(|n| !n.is_empty());
+            let first = bin.notes.first().cloned().unwrap_or_else(|| fmt.clone());
+            if bin.format == binary::Format::Le {
+                notes.extend(bin.notes.iter().skip(1).cloned());
+                notes.push(
+                    "LE/LX fixups aren't applied yet, so addresses of globals can read as 0 in the C".into(),
+                );
+            }
+            first
+        }
+        _ => format!("native program ({fmt}, {})", bin.arch),
+    };
+    if bin.arch == binary::Arch::X86_16 {
+        notes.push(
+            "16-bit code: functions decompile to C with segment:offset addresses (1000:0234 is 0x10000234); \
+             far pointers and segment registers show up as extra values in the C."
+                .into(),
+        );
+    }
     Detected {
         kind: Kind::Native,
-        what: format!("native program ({fmt}, {})", bin.arch),
+        what,
         language: "C",
         fidelity: Fidelity::Reconstruction,
-        notes: Vec::new(),
+        notes,
+    }
+}
+
+/// INSTALL.EXE / SETUP.EXE from an old disk is the installer, not the game.
+fn old_installer_hint(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ["install", "setup", "instal", "installer"].contains(&stem.as_str()) {
+        "This looks like the installer from an old floppy or CD: it copies (and often unpacks) the \
+         program's files, which sit next to it on the disk. To get at the program itself, zip the whole \
+         disk (or the installed folder) and drop the zip into Automatic, or open the program's own .exe."
+            .into()
+    } else {
+        String::new()
+    }
+}
+
+fn installer_detected(found: crate::installer::Found) -> Detected {
+    let mut notes = Vec::new();
+    if let Some(n) = &found.note {
+        notes.push(n.clone());
+    }
+    notes.push(
+        "Recover unpacks it, then recovers the main program inside; Automatic runs on every program inside."
+            .into(),
+    );
+    Detected {
+        what: format!("{} with the program packed inside", found.what),
+        language: "files inside",
+        fidelity: Fidelity::Reconstruction,
+        notes,
+        kind: Kind::Installer(Box::new(found)),
     }
 }
 

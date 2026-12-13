@@ -1,5 +1,6 @@
 # rekit on a server: rekit, its built-in decompiler, the web window (rekit-web)
-# and the optional tools Recover uses, in one image.
+# and the optional tools Recover uses (including innoextract and 7-Zip, which
+# unpack installers and archives), in one image.
 #
 #   docker build -f server/Dockerfile -t rekit-web .      (from the repo's top folder)
 #
@@ -54,6 +55,7 @@ ARG APKTOOL_VERSION
 ARG HERMES_DEC_VERSION
 RUN apt-get update && apt-get install -y --no-install-recommends \
       openjdk-17-jre-headless upx-ucl ca-certificates tini python3 python3-venv unzip \
+      innoextract 7zip \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv /opt/hermes-dec && /opt/hermes-dec/bin/pip install --no-cache-dir "hermes-dec==${HERMES_DEC_VERSION}" \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin rekit \

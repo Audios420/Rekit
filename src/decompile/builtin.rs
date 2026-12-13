@@ -74,6 +74,9 @@ pub fn target_for(bin: &Binary) -> Result<String, String> {
     let lang = match bin.arch {
         Arch::X86_64 => "x86:LE:64:default",
         Arch::X86 => "x86:LE:32:default",
+        // Ghidra's 16-bit protected mode addresses code as segment << 16 | offset,
+        // which is how rekit lays out DOS and NE programs.
+        Arch::X86_16 => "x86:LE:16:Protected Mode",
         _ => return Err(
             "the built-in decompiler handles x86 and x86-64 programs; for this one, install Ghidra"
                 .into(),
@@ -81,9 +84,41 @@ pub fn target_for(bin: &Binary) -> Result<String, String> {
     };
     let compiler = match bin.format {
         Format::Pe => "windows",
+        _ if bin.arch == Arch::X86_16 => "default",
         _ => "gcc",
     };
     Ok(format!("{lang}:{compiler}"))
+}
+
+/// 16-bit code: does the function at `addr` return with `retf` (so it's
+/// called far, and its arguments start 4 bytes up the stack, not 2)?
+fn returns_far(bin: &Binary, data: &[u8], addr: u64) -> bool {
+    let Some(dec) = crate::default_decoder() else {
+        return false;
+    };
+    let Some(off) = bin.addr_to_offset(addr) else {
+        return false;
+    };
+    let mut at = off as usize;
+    let mut ip = addr;
+    for _ in 0..4096 {
+        let Some(bytes) = data.get(at..data.len().min(at + 16)) else {
+            return false;
+        };
+        let Some(i) = dec.decode(bytes, ip, 16) else {
+            return false;
+        };
+        if i.flow == crate::decode::Flow::Return {
+            // Skip prefixes: retf is CB / CA iw.
+            let op = bytes[..i.len]
+                .iter()
+                .find(|&&b| !matches!(b, 0x26 | 0x2e | 0x36 | 0x3e | 0x66 | 0xf2 | 0xf3));
+            return matches!(op, Some(0xca | 0xcb));
+        }
+        at += i.len;
+        ip += i.len as u64;
+    }
+    false
 }
 
 /// A name the engine prints as a C identifier.
@@ -173,6 +208,20 @@ pub fn request(input: &Input) -> Result<String, String> {
     if !any {
         return Err("no loadable sections to decompile from".into());
     }
+    // 16-bit programs: what the loader patches in, the code segment of each
+    // code section, and the data segment C code keeps in DS.
+    for &(a, v) in &bin.patches {
+        let _ = writeln!(r, "patch {a:#x} {v:x}");
+    }
+    if bin.arch == Arch::X86_16 {
+        for s in bin.sections.iter().filter(|s| s.executable && s.size > 0) {
+            let end = s.addr + s.vsize.max(s.size) - 1;
+            let _ = writeln!(r, "track {:#x} {end:#x} CS {:x}", s.addr, s.addr >> 16);
+            if let Some(ds) = bin.data_seg {
+                let _ = writeln!(r, "track {:#x} {end:#x} DS {:x}", s.addr, ds >> 16);
+            }
+        }
+    }
     let mut used: HashSet<String> = HashSet::new();
     let mut unique = |n: String, addr: u64| {
         if used.insert(n.clone()) {
@@ -198,6 +247,25 @@ pub fn request(input: &Input) -> Result<String, String> {
         let name = input.thunks.get(&a).unwrap_or(n);
         let n = unique(c_name(name), a);
         let _ = writeln!(r, "func {a:#x} {n}");
+    }
+    for (a, n) in &bin.stubs {
+        // KERNEL.InitTask -> InitTask; USER.#32 -> USER_32
+        let short = match n.rsplit_once('.') {
+            Some((m, f)) if f.starts_with('#') => format!("{m}_{}", &f[1..]),
+            Some((_, f)) => f.to_string(),
+            None => n.clone(),
+        };
+        let n = unique(c_name(&short), *a);
+        let _ = writeln!(r, "func {a:#x} {n}");
+        // 16-bit Windows and OS/2 APIs are far pascal functions.
+        let _ = writeln!(r, "model {a:#x} __stdcall16far");
+    }
+    if bin.arch == Arch::X86_16 {
+        for &a in input.functions.keys() {
+            if returns_far(bin, input.data, a) {
+                let _ = writeln!(r, "model {a:#x} __stdcall16far");
+            }
+        }
     }
     // Named data: scalars and (up to 64 KB) arrays and tables.
     let mut named_data: BTreeMap<u64, u64> = BTreeMap::new();
@@ -287,7 +355,7 @@ pub fn request(input: &Input) -> Result<String, String> {
             continue;
         };
         let in_ro = bin.sections.iter().any(|s| {
-            !s.writable
+            (!s.writable || bin.bits == 16)
                 && !s.executable
                 && addr >= s.addr
                 && addr < s.addr.saturating_add(s.vsize.max(s.size))

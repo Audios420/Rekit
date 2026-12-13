@@ -48,16 +48,22 @@ COMMANDS:
                Works out what FILE is and uses the right path: .NET and Unity (C# via
                ILSpy), Python (PyInstaller, py2exe, .pyc via pycdc/uncompyle6), Java
                (.jar/.class/wrapped .exe via Vineflower or CFR), scripts packed into an
-               .exe (LÖVE and other zips: the original files), Android apps (.apk,
+               .exe (LÖVE and other zips: the original files), installers and archives
+               (unpacked, then the main program inside is recovered), MS-DOS and
+               16-bit Windows programs (C, from 16-bit code), Android apps (.apk,
                .aab, .xapk, .dex: Java/Kotlin via jadx as an Android Studio project,
                plus Unity, Xamarin, React Native, Flutter and native .so parts), native
                code (C via the built-in decompiler). Writes RECOVERY.md saying how close it is.
                Default folder: FILE-source next to FILE. --detect only says what FILE is.
 
-    unzip      Take the programs (PE, ELF, Mach-O) out of a .zip, safely:
-               rekit unzip FILE.zip [--out DIR] [--json]
-               Default folder: FILE-unzipped next to FILE. Other files are listed,
-               not written. Automatic does this for every .zip you give it.
+    unzip      Take the programs out of a .zip, an installer or an archive, safely:
+               rekit unzip FILE [--out DIR] [--json] [--if-archive]
+               .zip: only the programs (PE, ELF, Mach-O, DOS) are written; other files
+               are listed. Installers and archives (Inno Setup via innoextract; NSIS,
+               .7z, .rar, .cab, .msi, self-extractors, DOS ARJ/LHA via 7-Zip) are
+               unpacked whole. Default folder: FILE-unzipped next to FILE.
+               --if-archive: for any other file, say so instead of failing.
+               Automatic does this for every zip, installer and archive you give it.
 
     export     Source code you can build and test, written to a folder:
                rekit export FILE --out DIR [--no-build] [--no-structs]
@@ -176,6 +182,7 @@ const BOOL_FLAGS: &[&str] = &[
     "--fresh",
     "--force",
     "--detect",
+    "--if-archive",
 ];
 
 impl Args {
@@ -1722,6 +1729,7 @@ fn kind_key(k: &rekit::recover::Kind) -> &'static str {
         Kind::JavaExe => "java-exe",
         Kind::ScriptZip { .. } => "script-zip",
         Kind::Android(s) => s.container.key(),
+        Kind::Installer(_) => "installer",
         Kind::Native => "native",
         Kind::Unknown => "unknown",
     }
@@ -1733,6 +1741,34 @@ fn cmd_unzip(args: &Args) -> Result<(), String> {
         return Err(format!("file is larger than {} GiB", MAX_FILE_BYTES >> 30));
     }
     let data = std::fs::read(&args.file).map_err(|e| format!("{}: {e}", args.file))?;
+    let is_zip = data.starts_with(b"PK\x03\x04") || data.starts_with(b"PK\x05\x06");
+    let found = if is_zip {
+        None
+    } else {
+        rekit::installer::identify(&data)
+    };
+    if !is_zip && found.is_none() {
+        // Automatic asks about every program; "no" is an answer, not an error.
+        if args.has("--if-archive") {
+            if args.has("--json") {
+                out!(
+                    "{}",
+                    Json::obj()
+                        .field("ok", true)
+                        .field("archive", false)
+                        .build()
+                        .pretty()
+                );
+            } else {
+                out!("{}: not an archive or installer", args.file);
+            }
+            return Ok(());
+        }
+        return Err(format!(
+            "{} is not a zip, an installer or an archive rekit can unpack",
+            args.file
+        ));
+    }
     let out = match args.str("--out") {
         Some(o) => std::path::PathBuf::from(o),
         None => {
@@ -1744,20 +1780,99 @@ fn cmd_unzip(args: &Args) -> Result<(), String> {
             p.with_file_name(format!("{stem}-unzipped"))
         }
     };
-    let u = rekit::unpack::unzip_programs(&data, &out)?;
+    type Unpacked = (
+        Vec<(String, std::path::PathBuf)>,
+        Vec<String>,
+        Vec<(String, String)>,
+        usize,
+        String,
+        String,
+    );
+    let (programs, others, skipped, entries, summary, kind): Unpacked = match &found {
+        None => {
+            let u = rekit::unpack::unzip_programs(&data, &out)?;
+            (
+                u.programs
+                    .iter()
+                    .map(|p| (p.name.clone(), p.path.clone()))
+                    .collect(),
+                u.others.clone(),
+                u.skipped.clone(),
+                u.entries,
+                u.summary(),
+                "zip".into(),
+            )
+        }
+        Some(f) => {
+            let timeout =
+                std::time::Duration::from_secs(args.num("--timeout")?.unwrap_or(1800).max(1));
+            let x = rekit::installer::extract(
+                std::path::Path::new(&args.file),
+                &data,
+                f,
+                &out,
+                timeout,
+            )?;
+            let root = std::path::absolute(&out).unwrap_or(out.clone());
+            let progs: Vec<(String, std::path::PathBuf)> = x
+                .programs
+                .iter()
+                .map(|p| {
+                    (
+                        p.strip_prefix(&root)
+                            .unwrap_or(p)
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                        p.clone(),
+                    )
+                })
+                .collect();
+            let names: Vec<String> = progs
+                .iter()
+                .take(6)
+                .map(|(n, _)| n.rsplit('/').next().unwrap_or(n).to_string())
+                .collect();
+            let more = progs.len().saturating_sub(6);
+            let summary = if progs.is_empty() {
+                format!(
+                    "{}: no programs inside ({} file{})",
+                    f.what,
+                    x.files,
+                    if x.files == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "{}: {} program{} ({}{})",
+                    f.what,
+                    progs.len(),
+                    if progs.len() == 1 { "" } else { "s" },
+                    names.join(", "),
+                    if more > 0 {
+                        format!(" and {more} more")
+                    } else {
+                        String::new()
+                    }
+                )
+            };
+            let warn: Vec<(String, String)> = x
+                .warnings
+                .iter()
+                .map(|w| (String::new(), w.clone()))
+                .collect();
+            (progs, vec![], warn, x.files, summary, f.key.to_string())
+        }
+    };
     if args.has("--json") {
-        let programs: Vec<Json> = u
-            .programs
+        let programs: Vec<Json> = programs
             .iter()
-            .map(|p| {
+            .map(|(n, p)| {
                 Json::obj()
-                    .field("name", p.name.as_str())
-                    .field("path", p.path.to_string_lossy().as_ref())
+                    .field("name", n.as_str())
+                    .field("path", p.to_string_lossy().as_ref())
                     .build()
             })
             .collect();
-        let skipped: Vec<Json> = u
-            .skipped
+        let skipped: Vec<Json> = skipped
             .iter()
             .map(|(n, why)| {
                 Json::obj()
@@ -1766,8 +1881,7 @@ fn cmd_unzip(args: &Args) -> Result<(), String> {
                     .build()
             })
             .collect();
-        let others: Vec<Json> = u
-            .others
+        let others: Vec<Json> = others
             .iter()
             .take(200)
             .map(|n| Json::from(n.as_str()))
@@ -1776,6 +1890,8 @@ fn cmd_unzip(args: &Args) -> Result<(), String> {
             "{}",
             Json::obj()
                 .field("ok", true)
+                .field("archive", true)
+                .field("kind", kind)
                 .field(
                     "out",
                     std::path::absolute(&out)
@@ -1783,21 +1899,25 @@ fn cmd_unzip(args: &Args) -> Result<(), String> {
                         .to_string_lossy()
                         .as_ref()
                 )
-                .field("entries", u.entries as u64)
+                .field("entries", entries as u64)
                 .field("programs", Json::Arr(programs))
                 .field("others", Json::Arr(others))
                 .field("skipped", Json::Arr(skipped))
-                .field("summary", u.summary())
+                .field("summary", summary)
                 .build()
                 .pretty()
         );
     } else {
-        out!("{}: {}", args.file, u.summary());
-        for p in &u.programs {
-            out!("  {}", p.path.display());
+        out!("{}: {}", args.file, summary);
+        for (_, p) in &programs {
+            out!("  {}", p.display());
         }
-        for (n, why) in &u.skipped {
-            out!("  skipped {n}: {why}");
+        for (n, why) in &skipped {
+            if n.is_empty() {
+                out!("  note: {why}");
+            } else {
+                out!("  skipped {n}: {why}");
+            }
         }
     }
     Ok(())
@@ -1891,6 +2011,7 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
             }
             v
         }
+        Kind::Installer(found) => rekit::installer::tool_status(found).into_iter().collect(),
         Kind::Native | Kind::Il2Cpp { .. } => vec![(
             "decompiler (built-in or Ghidra)",
             decompile::builtin::find_engine().is_some()
@@ -2229,6 +2350,21 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
             lines.push(o.summary("source files"));
             outcome = Some(o);
         }
+        Kind::Installer(found) => {
+            let o = recover_installer(
+                args,
+                path,
+                &data,
+                &found,
+                &out_dir,
+                timeout,
+                &mut det,
+                &mut layout,
+                &mut exports,
+            )?;
+            lines.push(o.summary("files"));
+            outcome = Some(o);
+        }
         Kind::Unknown | Kind::Il2Cpp { .. } => unreachable!(),
     }
 
@@ -2283,6 +2419,155 @@ fn cmd_recover(args: &Args) -> Result<(), String> {
         out!("wrote {} (see RECOVERY.md)", out_dir.display());
     }
     Ok(())
+}
+
+/// Recover for an installer: unpack it into `files/`, then recover the main
+/// program inside (by running rekit again on it, into `<name>-source/`).
+#[allow(clippy::too_many_arguments)]
+fn recover_installer(
+    args: &Args,
+    path: &std::path::Path,
+    data: &[u8],
+    found: &rekit::installer::Found,
+    out_dir: &std::path::Path,
+    timeout: std::time::Duration,
+    det: &mut rekit::recover::Detected,
+    layout: &mut String,
+    exports: &mut Vec<Json>,
+) -> Result<rekit::recover::Outcome, String> {
+    use rekit::recover::{Fidelity, Item, Outcome, Status};
+    let files = out_dir.join("files");
+    eprintln!("unpacking the {}...", found.what);
+    let x = rekit::installer::extract(path, data, found, &files, timeout)
+        .map_err(|e| format!("couldn't unpack {}: {e}", args.file))?;
+    let mut o = Outcome {
+        extra_files: x.files,
+        ..Default::default()
+    };
+    o.notes.extend(x.warnings.iter().take(20).cloned());
+    layout.push_str(&format!(
+        "- `files/`: everything the {} held ({} files, {} KiB), as it was packed.
+",
+        found.what,
+        x.files,
+        x.bytes.div_ceil(1024)
+    ));
+    let rel = |p: &std::path::Path| {
+        p.strip_prefix(out_dir)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let nested = std::env::var_os("REKIT_NESTED").is_some();
+    let main = x.programs.first().cloned();
+    det.fidelity = Fidelity::None;
+    if let (Some(main), false) = (&main, nested) {
+        let stem = main
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "program".into());
+        let sub = out_dir.join(format!("{stem}-source"));
+        eprintln!("recovering {}...", rel(main));
+        let mut cmd =
+            std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        cmd.arg("recover")
+            .arg(main)
+            .arg("--out")
+            .arg(&sub)
+            .arg("--json")
+            .arg("--force");
+        for (k, v) in &args.flags {
+            if ["--out", "--json", "--force", "--detect"].contains(&k.as_str()) {
+                continue;
+            }
+            cmd.arg(k);
+            if let Some(v) = v {
+                cmd.arg(v);
+            }
+        }
+        cmd.env("REKIT_NESTED", "1");
+        let r = rekit::recover::run(
+            &mut cmd,
+            timeout + std::time::Duration::from_secs(60),
+            64 << 20,
+        )?;
+        let j = rekit::json::parse(&String::from_utf8_lossy(&r.stdout)).ok();
+        match j.filter(|_| r.ok) {
+            Some(j) => {
+                let what = j
+                    .get("what")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let fid = j.get("fidelity").and_then(|v| v.as_str()).unwrap_or("none");
+                det.fidelity = match fid {
+                    "original" => Fidelity::Original,
+                    "near-original" => Fidelity::NearOriginal,
+                    "reconstruction" => Fidelity::Reconstruction,
+                    _ => Fidelity::None,
+                };
+                det.language = match j.get("language").and_then(|v| v.as_str()).unwrap_or("") {
+                    "C#" => "C#",
+                    "Python" => "Python",
+                    "Java" => "Java",
+                    "scripts" => "scripts",
+                    "C" => "C",
+                    "" => "",
+                    _ => "source",
+                };
+                det.what = format!("{}; main program {} is a {what}", det.what, rel(main));
+                if let Some(Json::Arr(a)) = j.get("export") {
+                    exports.extend(a.iter().cloned());
+                }
+                o.items.push(Item {
+                    name: rel(main),
+                    file: rel(&sub),
+                    status: if det.fidelity == Fidelity::None {
+                        Status::Failed
+                    } else {
+                        Status::Ok
+                    },
+                    note: format!("{what}: recovered (see {}/RECOVERY.md)", rel(&sub)),
+                });
+                layout.push_str(&format!(
+                    "- `{}/`: the source recovered from {} (its own RECOVERY.md says how close it is).
+",
+                    rel(&sub),
+                    rel(main)
+                ));
+            }
+            None => {
+                let why = r
+                    .stderr
+                    .lines()
+                    .rev()
+                    .find(|l| l.starts_with("error"))
+                    .unwrap_or("recover failed")
+                    .to_string();
+                o.items.push(Item {
+                    name: rel(main),
+                    file: rel(main),
+                    status: Status::Extracted,
+                    note: format!("not recovered: {why}"),
+                });
+            }
+        }
+    }
+    for p in x.programs.iter().skip(if nested { 0 } else { 1 }).take(50) {
+        o.items.push(Item {
+            name: rel(p),
+            file: rel(p),
+            status: Status::Extracted,
+            note: "another program in the installer: open it in Recover, or drop the installer into Automatic to run on all of them".into(),
+        });
+    }
+    if x.programs.is_empty() {
+        o.notes.push("no programs came out: the installer may download its files, or keep them in separate files next to it".into());
+    }
+    if let Some(n) = &found.note {
+        o.next_steps.push(n.clone());
+    }
+    Ok(o)
 }
 
 fn cmd_decompile(

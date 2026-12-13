@@ -71,10 +71,26 @@ mod iced_backend {
             if i.is_invalid() {
                 return None;
             }
-            let target = match i.near_branch_target() {
+            let mut target = match i.near_branch_target() {
                 0 => None,
                 t => Some(t),
             };
+            if bitness == 16 {
+                // 16-bit addresses are segment << 16 | offset: a near branch
+                // stays in its segment, a far one names the segment.
+                target = target.map(|t| (addr & !0xffff) | (t & 0xffff));
+                if matches!(i.op0_kind(), OpKind::FarBranch16 | OpKind::FarBranch32) {
+                    let seg = (u64::from(i.far_branch_selector())
+                        + crate::binary::mz::DOS_LOAD_SEG)
+                        & 0xffff;
+                    let off = if i.op0_kind() == OpKind::FarBranch16 {
+                        u64::from(i.far_branch16())
+                    } else {
+                        u64::from(i.far_branch32()) & 0xffff
+                    };
+                    target = Some((seg << 16) | off);
+                }
+            }
             let flow = match i.flow_control() {
                 FlowControl::Next | FlowControl::XbeginXabortXend => match i.mnemonic() {
                     Mnemonic::Hlt => Flow::Stop,
@@ -127,6 +143,11 @@ mod iced_backend {
                     }
                     _ => {}
                 }
+            }
+            if bitness == 16 {
+                // Memory operands are relative to a segment register whose
+                // value isn't known here, and 16-bit immediates are rarely addresses.
+                mem_ref = None;
             }
             Some(Insn {
                 addr,

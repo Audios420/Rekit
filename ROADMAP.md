@@ -96,6 +96,9 @@
 - [x] Android: .apk, .aab, .xapk/.apks/.apkm and .dex through jadx (Android Studio project) and apktool; Unity Mono and Xamarin/MAUI assemblies (incl. compressed assembly stores) through ILSpy; React Native bundles (Hermes through hermes-dec); Flutter, IL2CPP and the app's own .so libraries routed to the right tool
 - [ ] Next for Android: Dart (Flutter) names via blutter; ARM native code once the built-in decompiler has ARM specs
 - [x] RECOVERY.md with how close the result is, per-module results and next steps
+- [x] Old programs: MS-DOS (MZ), 16-bit Windows 3.x / OS/2 (NE, with imports, exports and fixups), DOS-extender LE/LX; 16-bit code decompiles through the engine's 16-bit protected-mode model (segment << 16 | offset addresses), with relocations applied and CS/DS tracked
+- [x] Installers and archives: Inno Setup (innoextract), NSIS, .7z/.rar/.cab/.msi and self-extractors (7-Zip), self-extracting zips (built in); Recover unpacks and recovers the main program inside, Automatic runs on every program inside
+- [ ] Next for old programs: LE/LX fixups; DOS packers (LZEXE, PKLITE, EXEPACK) unpacked first; Borland overlays; InstallShield data1.cab (unshield); Inno Setup 6.4+ once innoextract supports it
 - [x] The window: "Get the source back" drop zone, File › Recover source…, a Recover button in the workspace
 - [ ] Next: py2exe's main script (PYTHONSCRIPT resource); VB6 forms and P-code; Java compile check; ship pycdc and Vineflower with the installer
 

@@ -23,6 +23,12 @@
 //   importproto <slot> <C declaration>            the prototype of the import called through slot
 //   noreturn <addr> / noreturnimport <slot>       a function / import that never returns
 //   decompile <addr>                              decompile this function
+//   patch <addr> <value>                          a 16-bit word the loader writes there
+//                                                 (DOS relocations, NE fixups)
+//   model <addr> <name>                           the calling convention of the function at addr
+//                                                 (16-bit: __stdcall16far for code reached by far calls)
+//   track <start> <end> <reg> <value>             a register that holds a known value in
+//                                                 this address range (16-bit: CS, DS)
 // Output on stdout, per function:
 //   @@BEGIN <addr>\n<C code>\n@@END     or     @@ERROR <addr> <message>
 // then one line per global the C refers to (named or found while decompiling):
@@ -68,6 +74,7 @@ class SegImage : public LoadImage {
   vector<uint1> file;
   vector<Seg> segs;
   vector<Slot> slots;
+  map<uintb, uint1> patches;  // bytes the loader changes (relocations)
   int4 ptrsize;
   uintb extLo, extHi;  // the made-up area holding the imports
   AddrSpace *space;
@@ -86,6 +93,7 @@ public:
     return e;
   }
   void setSlots(const vector<Slot> &s, int4 psize, uintb lo, uintb hi) { slots = s; ptrsize = psize; extLo = lo; extHi = hi; }
+  void patchWord(uintb addr, uintb value) { patches[addr] = (uint1)value; patches[addr + 1] = (uint1)(value >> 8); }
   virtual void loadFill(uint1 *ptr, int4 size, const Address &addr) {
     uintb start = addr.getOffset();
     memset(ptr, 0, size);
@@ -102,6 +110,11 @@ public:
         if (rel < s.filesize && s.fileoff + rel < file.size())
           ptr[a - start] = file[s.fileoff + rel];
       }
+    }
+    // Relocated words read as the loader leaves them.
+    if (any) {
+      map<uintb, uint1>::const_iterator it = patches.lower_bound(start);
+      for (; it != patches.end() && it->first < start + size; ++it) ptr[it->first - start] = it->second;
     }
     // Import slots read as pointers to their made-up addresses.
     for (size_t i = 0; i < slots.size(); ++i) {
@@ -293,6 +306,10 @@ extern "C" int rekit_decomp_main(int argc, char **argv) {
   vector<string> typedecls, structdecls;
   vector<pair<uintb, string> > protos, importprotos;
   set<uintb> noreturnAt, noreturnSlot;
+  vector<pair<uintb, uintb> > patchlist;
+  vector<pair<uintb, string> > models;
+  // Tracked registers: (start, end) -> (register, value)
+  map<pair<uintb, uintb>, vector<pair<string, uintb> > > tracked;
   {
     ifstream req(argv[2]);
     if (!req) { cerr << "cannot read " << argv[2] << endl; return 2; }
@@ -303,7 +320,7 @@ extern "C" int rekit_decomp_main(int argc, char **argv) {
       string kw;
       in >> kw;
       if (kw == "file") { getline(in >> ws, file); }
-      else if (kw == "target") in >> target;
+      else if (kw == "target") getline(in >> ws, target);  // ids can hold spaces ("Protected Mode")
       else if (kw == "seg") {
         string a, b, c, d; int ro = 0;
         in >> a >> b >> c >> d >> ro;
@@ -321,6 +338,13 @@ extern "C" int rekit_decomp_main(int argc, char **argv) {
         (kw == "data" ? datas : strings).push_back(make_pair(make_pair(hexnum(a), sz), n));
       }
       else if (kw == "decompile") { string a; in >> a; todo.push_back(hexnum(a)); }
+      else if (kw == "model") { string a, m; in >> a >> m; models.push_back(make_pair(hexnum(a), m)); }
+      else if (kw == "patch") { string a, v; in >> a >> v; patchlist.push_back(make_pair(hexnum(a), hexnum(v))); }
+      else if (kw == "track") {
+        string a, b, reg, v;
+        in >> a >> b >> reg >> v;
+        tracked[make_pair(hexnum(a), hexnum(b))].push_back(make_pair(reg, hexnum(v)));
+      }
       else if (kw == "noreturn" || kw == "noreturnimport") {
         string a;
         in >> a;
@@ -358,6 +382,21 @@ extern "C" int rekit_decomp_main(int argc, char **argv) {
 
   AddrSpace *spc = arch->getDefaultCodeSpace();
   Scope *glb = arch->symboltab->getGlobalScope();
+  for (size_t i = 0; i < patchlist.size(); ++i) arch->getImage()->patchWord(patchlist[i].first, patchlist[i].second);
+  for (map<pair<uintb, uintb>, vector<pair<string, uintb> > >::const_iterator it = tracked.begin(); it != tracked.end(); ++it) {
+    try {
+      // createSet replaces the range's set, so the spec's defaults (DF = 0) go back in too.
+      TrackedSet defaults = arch->context->getTrackedSet(Address(spc, it->first.first));
+      TrackedSet &ts = arch->context->createSet(Address(spc, it->first.first), Address(spc, it->first.second));
+      ts = defaults;
+      for (size_t k = 0; k < it->second.size(); ++k) {
+        TrackedContext tc;
+        tc.loc = arch->translate->getRegister(it->second[k].first);
+        tc.val = it->second[k].second;
+        ts.push_back(tc);
+      }
+    } catch (LowlevelError &e) { cerr << "@@WARN track " << it->second[0].first << ": " << oneLine(e.explain) << endl; }
+  }
   int4 ptrsize = spc->getAddrSize();
   // Values in read-only data (constants, string tables, import slots) are
   // folded into the C, as Ghidra does with "respect read-only flags".
@@ -498,6 +537,14 @@ extern "C" int rekit_decomp_main(int argc, char **argv) {
   for (set<uintb>::const_iterator it = noreturnAt.begin(); it != noreturnAt.end(); ++it) {
     Funcdata *fd = glb->queryFunction(Address(spc, *it));
     if (fd != (Funcdata *)0) fd->getFuncProto().setNoReturn(true);
+  }
+  for (size_t i = 0; i < models.size(); ++i) {
+    Funcdata *fd = glb->queryFunction(Address(spc, models[i].first));
+    ProtoModel *m = arch->getModel(models[i].second);
+    if (fd != (Funcdata *)0 && m != (ProtoModel *)0 && !fd->getFuncProto().isInputLocked()) {
+      fd->getFuncProto().setModel(m);
+      fd->getFuncProto().setModelLock(true);
+    }
   }
   for (size_t i = 0; i < protos.size(); ++i) {
     Funcdata *fd = glb->queryFunction(Address(spc, protos[i].first));
