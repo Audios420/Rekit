@@ -110,6 +110,14 @@
 - [x] Structured JSON answers, refusal fallback, plain-English errors (bad key, rate limit, busy, offline)
 - [ ] Next: explain a whole call chain; MCP prompt "explain this function" for AI clients
 
+## v0.10: Clean up and Make it build with Claude (in progress)
+- [x] Claude works through a whole recovered source folder on a copy, with rekit's tools: list, read, search, edit, rename a symbol everywhere, run the build check
+- [x] Clean up: names, comments, readable decompiled code; Make it build: fix errors until the build check passes
+- [x] Build check per project kind: C/C++ compiler on each file, `dotnet build`, Python's compiler, javac; build files can't be changed by Claude
+- [x] Cost estimate before a run (per model, from the source's size), a spend cap it never passes, live cost while it runs, AI_REPORT.md at the end
+- [x] Desktop dialog (File › Improve source with Claude, and after Export / Recover); on the web, a server job in Runs that keeps going after the tab closes
+- [ ] Next: run it as an Automatic step; apply Claude's renames back into the rekit project file; a real-run check of estimates against actual cost
+
 ## v0.10: rekit on a server (website)
 - [x] `rekit-web` (server/): the desktop window's screens in a browser, over an HTTP API that runs rekit's own commands
 - [x] Password sign-in (session cookie, lockout after 5 wrong tries), only files in the data folder, key kept on the server

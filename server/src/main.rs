@@ -14,6 +14,8 @@
 //!
 //! Settings come from environment variables; see `rekit-web --help`.
 
+#[path = "../../desktop/src/agent_core.rs"]
+mod agent_core;
 #[path = "../../desktop/src/ai_core.rs"]
 mod ai_core;
 mod auth;
@@ -240,6 +242,20 @@ async fn invoke(
             let e = ai_core::explain_with_key(&key, &context, &options).await?;
             ok(json!(e))
         }
+        "agent_scan" => {
+            let dir = jobs::agent_dir(&app, &text("dir").unwrap_or_default())?;
+            let effort = text("effort").unwrap_or_else(|| "medium".into());
+            let s = tokio::task::spawn_blocking(move || agent_core::scan(&dir, &effort)).await.map_err(|e| e.to_string())??;
+            ok(json!(s))
+        }
+        "agent_start" => {
+            let key = keys::get(&app).ok_or("No API key yet. Add one in Settings › AI.")?;
+            let dir = jobs::agent_dir(&app, &text("dir").unwrap_or_default())?;
+            let options: agent_core::AgentOptions =
+                serde_json::from_value(field("options")).map_err(|e| format!("bad options: {e}"))?;
+            let cell = jobs::start_agent(&app, key, dir, options)?;
+            ok(jobs::log(&cell, 0))
+        }
         _ => Err(ApiError(StatusCode::NOT_FOUND, format!("'{cmd}' is not something the web version can do"))),
     }
 }
@@ -291,7 +307,7 @@ Settings (environment variables):
   REKIT_TRUST_PROXY=1   behind a reverse proxy: read the visitor's address from X-Forwarded-For
   REKIT_INSECURE_COOKIE=1  allow sign-in over plain http (testing only)
   REKIT_NO_AUTH=1       no password; only allowed on a 127.0.0.1 address
-  ANTHROPIC_API_KEY     Explain's key, if not saved in Settings
+  ANTHROPIC_API_KEY     the key for Explain, Clean up and Make it build, if not saved in Settings
   REKIT_UPDATES_DIR     read-only folder with update.sh's status.json (Settings › Updates)
   REKIT_UPDATES_INBOX   folder where the site drops check/update requests for update.sh
 

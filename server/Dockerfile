@@ -22,7 +22,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src src
 COPY web web
 COPY engine engine
-COPY desktop/src/ai_core.rs desktop/src/ai_core.rs
+COPY desktop/src/ai_core.rs desktop/src/agent_core.rs desktop/src/
 COPY desktop/ui desktop/ui
 COPY server/Cargo.toml server/Cargo.lock* server/
 COPY server/src server/src
@@ -46,14 +46,16 @@ ARG ILSPYCMD_VERSION
 RUN dotnet tool install --tool-path /opt/ilspy ilspycmd --version "$ILSPYCMD_VERSION"
 
 # ---------------------------------------------------------------- what runs
-# Microsoft's .NET runtime image (Ubuntu 24.04) carries what ilspycmd needs.
-FROM mcr.microsoft.com/dotnet/runtime:8.0-noble
+# Microsoft's .NET SDK image (Ubuntu 24.04): ilspycmd runs on it, and Make it
+# build with Claude runs `dotnet build` on recovered C# projects.
+FROM mcr.microsoft.com/dotnet/sdk:8.0-noble
 ARG VINEFLOWER_VERSION
 ARG JADX_VERSION
 ARG APKTOOL_VERSION
 ARG HERMES_DEC_VERSION
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      openjdk-17-jre-headless upx-ucl ca-certificates tini python3 python3-venv unzip \
+      openjdk-17-jdk-headless upx-ucl ca-certificates tini python3 python3-venv unzip \
+      gcc g++ libc6-dev \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv /opt/hermes-dec && /opt/hermes-dec/bin/pip install --no-cache-dir "hermes-dec==${HERMES_DEC_VERSION}" \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin rekit \

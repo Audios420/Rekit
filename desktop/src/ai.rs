@@ -29,7 +29,7 @@ fn stored_key() -> Option<String> {
 }
 
 /// The key to use: the one saved in Settings, else $ANTHROPIC_API_KEY.
-fn api_key() -> Option<String> {
+pub fn api_key() -> Option<String> {
     stored_key().or_else(|| std::env::var("ANTHROPIC_API_KEY").ok().filter(|k| !k.trim().is_empty()))
 }
 
@@ -89,6 +89,7 @@ mod tests {
     /// The whole path through a fake Anthropic server: headers, body, answer.
     #[test]
     fn explain_against_a_fake_server() {
+        let _turn = crate::ai_core::tests::FAKE_API.lock().unwrap_or_else(|e| e.into_inner());
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

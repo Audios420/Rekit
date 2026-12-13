@@ -6,8 +6,11 @@ graphs, the live log), running on a Linux server you rent, behind a password
 and HTTPS.
 
 - **What runs where.** Your files are uploaded to *your* server and rekit
-  works on them there. Nothing goes anywhere else, except Explain, which sends
-  one function to Anthropic when you click it (with your own key, as in the app).
+  works on them there. Nothing goes anywhere else, except the AI features, with
+  your own key as in the app: Explain sends one function to Anthropic when you
+  click it, and Clean up / Make it build send the source folder you pick. Those
+  two run on the server as jobs, so they keep going when you close the tab; Runs
+  shows each one's log and what it has cost so far against its spend cap.
 - **What's different from the desktop app.** "Open" uploads the file. "Open
   folder" downloads the folder as a .zip. Tool paths (Ghidra, ILSpy) are set
   up on the server, not in Settings. Closing the browser tab stops any
@@ -161,7 +164,7 @@ In `.env`:
 | --- | --- | --- |
 | `REKIT_DOMAIN` | the address Caddy gets a certificate for | (required) |
 | `REKIT_PASSWORD` | the sign-in password, at least 10 characters | (required) |
-| `ANTHROPIC_API_KEY` | Explain's key, if you'd rather not paste it in Settings | none |
+| `ANTHROPIC_API_KEY` | the key for Explain, Clean up and Make it build, if you'd rather not paste it in Settings | none |
 | `REKIT_MAX_UPLOAD_MB` | biggest upload | 2048 |
 | `REKIT_MAX_JOBS` | rekit runs at once; the rest wait their turn | 2 |
 | `REKIT_KEEP_DAYS` | delete uploads and results untouched this many days (0 = never) | 30 |
@@ -205,6 +208,8 @@ opening it to the internet. `rekit-web --help` lists every setting.
 `desktop/ui/`, plus `web/web.js`, which stands in for the desktop app's Rust
 side: the window's commands become calls to `/api/invoke/...`, progress
 streams back line by line, file pickers and drag-and-drop upload, and "open
-folder" downloads a .zip. Explain's request is shared with the desktop app
-(`desktop/src/ai_core.rs`). `cargo test` in this folder checks the sign-in,
+folder" downloads a .zip. The AI code is shared with the desktop app
+(`desktop/src/ai_core.rs` for Explain, `desktop/src/agent_core.rs` for Clean up
+and Make it build). The image has gcc, the .NET SDK, a JDK and Python, so
+Make it build can check C, C#, Java and Python projects. `cargo test` in this folder checks the sign-in,
 the path rules, uploads, downloads and the key handling.
