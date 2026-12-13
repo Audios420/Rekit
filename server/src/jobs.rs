@@ -65,6 +65,9 @@ pub struct Job {
     pub result: Option<Output>,
     /// Automatic: each file's progress.
     pub files: Vec<FileStat>,
+    /// AI runs (Clean up, Make it build): tokens and money so far.
+    #[serde(default)]
+    pub usage: Option<crate::agent_core::Usage>,
     #[serde(skip)]
     pid: Option<u32>,
     #[serde(skip)]
@@ -236,6 +239,8 @@ fn summary(j: &Job) -> Value {
         "last": j.lines.back(), "lines": j.first + j.lines.len() as u64,
         "files": j.files.iter().map(|f| json!({"path": f.path, "status": f.status, "detail": f.detail})).collect::<Vec<_>>(),
         "error": j.result.as_ref().filter(|r| !r.ok && !r.cancelled).map(error_of),
+        "usage": j.usage,
+        "agent": (j.kind == "agent").then(|| json!({ "source": j.args.first(), "mode": j.args.get(1), "model": j.args.get(2) })),
     })
 }
 
@@ -380,6 +385,7 @@ pub fn start_command(app: &Shared, args: Vec<String>) -> Result<Arc<Cell>, Strin
         first: 0,
         result: None,
         files: vec![],
+        usage: None,
         pid: None,
         cancel: false,
     });
@@ -532,6 +538,7 @@ pub fn start_automatic(app: &Shared, req: AutoRequest) -> Result<Arc<Cell>, Stri
         first: 0,
         result: None,
         files: req.files.iter().map(|p| FileStat { path: p.clone(), status: "queued".into(), detail: String::new(), lines: vec![] }).collect(),
+        usage: None,
         pid: None,
         cancel: false,
     });
@@ -755,4 +762,86 @@ async fn run_automatic(app: &Shared, cell: &Arc<Cell>, req: &AutoRequest, dir: &
         let _ = std::fs::write(Path::new(dir).join("summary.md"), md);
         cell.push_line("Wrote summary.md".into());
     }
+}
+
+// ------------------------------------------------------------ AI runs
+
+/// A folder an AI run may work from: inside the data folder, below one of its
+/// top folders (the copy goes next to it, so its parent must be ours too).
+pub fn agent_dir(app: &Shared, dir: &str) -> Result<std::path::PathBuf, String> {
+    let p = Path::new(dir);
+    if !crate::run::inside(&app.cfg.data, p) || !p.is_dir() {
+        return Err("pick a source folder on this server (an export or a recovered source folder)".into());
+    }
+    let real = p.canonicalize().map_err(|e| e.to_string())?;
+    let depth = real.strip_prefix(&app.cfg.data).map(|r| r.components().count()).unwrap_or(0);
+    let top = real.strip_prefix(&app.cfg.data).ok().and_then(|r| r.components().next()).map(|c| c.as_os_str().to_string_lossy().into_owned());
+    if depth < 2 || !matches!(top.as_deref(), Some("files" | "runs" | "out")) {
+        return Err("pick a source folder inside your files, runs or results".into());
+    }
+    Ok(real)
+}
+
+/// Clean up or Make it build as a job: it keeps going after the tab closes,
+/// shows in Runs with what it has cost so far, and Cancel stops it.
+pub fn start_agent(app: &Shared, key: String, dir: std::path::PathBuf, opts: crate::agent_core::AgentOptions) -> Result<Arc<Cell>, String> {
+    let what = if opts.mode == "build" { "Make it build" } else { "Clean up" };
+    let cell = app.tasks.add(Job {
+        id: 0,
+        kind: "agent".into(),
+        label: format!("{what} with Claude: {}", base(&dir.display().to_string())),
+        args: vec![dir.display().to_string(), opts.mode.clone(), opts.model.clone()],
+        file: None,
+        out: None,
+        started: now(),
+        ended: None,
+        state: "running".into(),
+        lines: VecDeque::new(),
+        first: 0,
+        result: None,
+        files: vec![],
+        usage: None,
+        pid: None,
+        cancel: false,
+    });
+    let (app2, c2) = (app.clone(), cell.clone());
+    tokio::spawn(async move {
+        let _permit = wait_turn(&app2, &c2).await;
+        let c3 = c2.clone();
+        let cancelled = move || c3.cancelled();
+        let c4 = c2.clone();
+        let event = move |e: crate::agent_core::Event| match e {
+            crate::agent_core::Event::Line { text } => {
+                // The copy's folder is where the results are: Download in Runs.
+                if let Some(d) = text.strip_prefix("Working on a copy: ") {
+                    let d = d.to_string();
+                    c4.update(|j| j.out = Some(d));
+                }
+                c4.push_line(text)
+            }
+            crate::agent_core::Event::Usage { usage } => c4.update(|j| j.usage = Some(usage)),
+        };
+        let ctl = crate::agent_core::Control { cancelled: &cancelled, event: &event };
+        let r = crate::agent_core::run(&key, &dir, &opts, &ctl).await;
+        let out = match r {
+            Ok(o) => {
+                c2.update(|j| {
+                    j.out = Some(o.dir.clone());
+                    j.usage = Some(o.usage.clone());
+                });
+                Output {
+                    ok: o.error.is_none() && o.stopped != "cancelled",
+                    cancelled: o.stopped == "cancelled",
+                    stdout: serde_json::to_string(&o).unwrap_or_default(),
+                    stderr: o.error.map(|e| format!("error: {e}\n")).unwrap_or_default(),
+                }
+            }
+            Err(e) => {
+                c2.push_line(format!("error: {e}"));
+                Output { ok: false, cancelled: false, stdout: json!({ "error": e }).to_string(), stderr: String::new() }
+            }
+        };
+        finish(&app2, &c2, out);
+    });
+    Ok(cell)
 }

@@ -365,12 +365,13 @@
       if (f) f.hidden = true;
     }
     const keyNote = Array.from(document.querySelectorAll('#settings p.muted.small')).find((p) => p.textContent.includes('Credential Manager'));
-    if (keyNote) keyNote.textContent = "Explain sends the function's decompiled code, disassembly and the names of its callers and callees to Anthropic, only when you click it. Your key is kept on your server, readable only by rekit, and is never sent back to the browser. Get a key at console.anthropic.com.";
+    if (keyNote) keyNote.textContent = "Explain sends the function's decompiled code, disassembly and the names of its callers and callees to Anthropic, only when you click it. Clean up and Make it build send the source folder you pick, and run on the server. Your key is kept on your server, readable only by rekit, and is never sent back to the browser. Get a key at console.anthropic.com.";
     const rename = (id, text) => { const b = document.getElementById(id); if (b) b.textContent = text; };
     const foot = document.querySelector('.drops-foot');
     if (foot) foot.textContent = 'Files go only to your own rekit server.';
     rename('auto-open', 'Download results (.zip)');
     rename('rec-open', 'Download source (.zip)');
+    rename('ag-open', 'Download (.zip)');
     // Sign out, at the right of the menu bar.
     const bar = document.querySelector('.menubar');
     if (bar) {

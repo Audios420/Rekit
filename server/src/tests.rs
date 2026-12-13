@@ -464,3 +464,94 @@ async fn sign_in_survives_a_restart() {
     drop(a);
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// Answers one request like Anthropic's API would, with `reply`.
+fn fake_anthropic(reply: Value) -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 65536];
+        loop {
+            let n = sock.read(&mut chunk).unwrap();
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf).to_string();
+            if let Some(h) = text.find("\r\n\r\n") {
+                let len = text[..h]
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                    .unwrap_or(0);
+                if buf.len() >= h + 4 + len {
+                    break;
+                }
+            }
+        }
+        let r = reply.to_string();
+        write!(sock, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", r.len(), r).unwrap();
+    });
+    port
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // tests that use the fake API take turns
+async fn ai_runs_on_the_server() {
+    let d = tmpdir("agent");
+    let a = app(&d);
+    let tok = sign_in(&a).await;
+    let src = a.cfg.data.join("out/abc/game-src");
+    std::fs::create_dir_all(src.join("src")).unwrap();
+    std::fs::write(src.join("src/main.py"), "print('hi')\n").unwrap();
+    let dir = src.display().to_string();
+
+    // The estimate, before anything runs.
+    let s = invoke_json(&a, &tok, "agent_scan", json!({ "dir": dir })).await;
+    assert_eq!(s["source_files"], 1, "{s}");
+    assert_eq!(s["language"], "Python");
+    assert!(s["estimates"].as_array().unwrap().iter().any(|e| e["model"] == "claude-opus-5-5" && e["typical"].as_f64().unwrap() > 0.0));
+
+    // Only folders inside the data folder's files, runs and results.
+    for bad in ["/etc".to_string(), a.cfg.data.display().to_string(), a.cfg.data.join("out").display().to_string(), a.cfg.data.join("secrets").display().to_string()] {
+        let (st, _, b) = send(&a, req("POST", "/api/invoke/agent_scan", Some(&tok), true, Body::from(json!({ "dir": bad }).to_string()))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {b}");
+    }
+
+    // No key, no run.
+    let start = json!({ "dir": dir, "options": { "mode": "cleanup", "cap_usd": 2.0 } });
+    let (st, _, b) = send(&a, req("POST", "/api/invoke/agent_start", Some(&tok), true, Body::from(start.to_string()))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(b.contains("API key"), "{b}");
+
+    // With a key: a job, in Runs, with what it cost.
+    let job = {
+        let _turn = crate::ai_core::tests::FAKE_API.lock().unwrap_or_else(|e| e.into_inner());
+        let port = fake_anthropic(json!({
+            "model": "claude-opus-5-5", "stop_reason": "end_turn",
+            "content": [{ "type": "text", "text": "Nothing to clean: it's one line." }],
+            "usage": { "input_tokens": 1000, "output_tokens": 100, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0 }
+        }));
+        std::env::set_var("REKIT_ANTHROPIC_URL", format!("http://127.0.0.1:{port}/v1/messages"));
+        keys::set(&a, "sk-ant-test-key").unwrap();
+        let r = invoke_json(&a, &tok, "agent_start", start.clone()).await;
+        let id = r["job"]["id"].as_u64().unwrap();
+        let mut log = Value::Null;
+        for _ in 0..100 {
+            log = invoke_json(&a, &tok, "job_log", json!({ "id": id, "from": 0 })).await;
+            if log["job"]["state"] != "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        log
+    };
+    assert_eq!(job["job"]["state"], "done", "{job}");
+    assert_eq!(job["job"]["kind"], "agent");
+    assert!((job["job"]["usage"]["cost_usd"].as_f64().unwrap() - 0.006).abs() < 1e-9, "{job}");
+    let out = job["job"]["out"].as_str().unwrap();
+    assert!(out.ends_with("/out/abc/game-src-ai-cleanup"), "{out}");
+    let outcome: Value = serde_json::from_str(job["result"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(outcome["summary"], "Nothing to clean: it's one line.");
+    assert!(std::fs::read_to_string(Path::new(out).join("AI_REPORT.md")).unwrap().contains("Nothing to clean"));
+    let _ = std::fs::remove_dir_all(d);
+}

@@ -21,7 +21,7 @@ const store = {
   set(k, v) { try { localStorage.setItem('rekit.' + k, JSON.stringify(v)); } catch { /* private mode */ } },
 };
 // updates: check GitHub once a day for a newer release (notify only; see onboard.js).
-let settings = { aiModel: 'claude-opus-5-5', aiEffort: 'medium', ...store.get('settings', { ghidra: '', ilspy: '', engine: '', updates: true }) };
+let settings = { aiModel: 'claude-opus-5-5', aiEffort: 'medium', agentEffort: 'medium', agentCap: 10, ...store.get('settings', { ghidra: '', ilspy: '', engine: '', updates: true }) };
 const toolArgs = () => [...(settings.ghidra ? ['--ghidra', settings.ghidra] : []), ...(settings.ilspy ? ['--ilspy', settings.ilspy] : [])];
 // Which decompiler for native code: '' = rekit decides (Ghidra if installed, else built-in).
 const nativeArgs = () => [...toolArgs(), ...(settings.engine ? ['--with', settings.engine] : [])];
@@ -143,13 +143,15 @@ function errorOf(r) {
 }
 const cleanErr = (s) => (s || '').trim().split('\n').filter((l) => l.startsWith('error')).map((l) => l.replace(/^error:\s*/, '')).join('\n') || (s || '').trim().split('\n').slice(-12).join('\n');
 
+// action: { label, run }, or a list of them.
 function toast(html, action) {
   const t = $('#toast');
-  t.innerHTML = html + (action ? ` <button class="link act">${esc(action.label)}</button>` : '');
+  const acts = Array.isArray(action) ? action : action ? [action] : [];
+  t.innerHTML = html + acts.map((a) => ` <button class="link act">${esc(a.label)}</button>`).join('');
   t.hidden = false;
-  if (action) t.querySelector('.act').onclick = action.run;
+  t.querySelectorAll('.act').forEach((b, i) => { b.onclick = acts[i].run; });
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => { t.hidden = true; }, action ? 12000 : 5000);
+  toast.timer = setTimeout(() => { t.hidden = true; }, acts.length ? 12000 : 5000);
 }
 
 // ------------------------------------------------------------ state
@@ -1026,7 +1028,10 @@ async function exportSource() {
   if (!r.ok) { toast(esc(errorOf(r))); return; }
   let j = {}; try { j = JSON.parse(r.stdout); } catch { /* text output */ }
   const line = j.language === 'csharp' ? 'C# project written.' : `${j.functions ?? '?'} functions exported${j.compile != null ? `, ${j.compile} compile` : ''}.`;
-  toast(`${esc(line)} See BUILD_REPORT.md.`, { label: 'Open folder', run: () => invoke('open_folder', { path: out }) });
+  toast(`${esc(line)} See BUILD_REPORT.md.`, [
+    { label: 'Open folder', run: () => invoke('open_folder', { path: out }) },
+    { label: 'Improve with Claude…', run: () => openAgent(out) },
+  ]);
 }
 
 // ------------------------------------------------------------ recover source
@@ -1046,6 +1051,7 @@ async function startRecover(path) {
   $('#recover').hidden = false;
   $('#rec-kind').textContent = '…';
   $('#rec-open').hidden = true;
+  $('#rec-agent').hidden = true;
   $('#rec-where').hidden = false;
   $('#rec-run').hidden = false;
   $('#rec-run').disabled = true;
@@ -1131,8 +1137,224 @@ function renderRecoverResult(j) {
     <p class="small muted">Written to <span class="mono">${esc(j.dir)}</span>. RECOVERY.md there explains what's what.</p>`;
   $('#rec-run').hidden = true;
   $('#rec-open').hidden = false;
+  $('#rec-agent').hidden = !j.dir;
   $('#rec-foot').textContent = '';
   addRecent(R.file, `source recovered · ${j.language || ''}`);
+}
+
+// ------------------------------------------------------------ clean up / make it build (AI)
+// Claude works through a whole source folder (src/agent_core.rs) with a few
+// tools: read, search, edit, rename everywhere, run the build check. It works
+// on a copy, shows a cost estimate before it starts, and stops before it could
+// pass the spend cap. The web version runs it on the server as a job (Runs).
+const G = { dir: null, scan: null, err: '', scanning: false, mode: 'cleanup', model: null, effort: null, cap: null, focus: '',
+  running: false, id: null, lines: [], usage: null, result: null };
+const money = (x) => (x == null || isNaN(x) ? '–' : x > 0 && x < 0.01 ? '<$0.01' : `$${x.toFixed(2)}`);
+const kTokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n || 0));
+const AG_MODES = {
+  cleanup: ['Clean up', 'Rename functions and variables across the whole project, add comments, and make decompiled code read like source.'],
+  build: ['Make it build', 'Fix compile errors in the source, run the build check again, and repeat until it builds or only unfixable errors are left.'],
+};
+const AG_STOP = { done: ['Finished', 'ok'], cap: ['Stopped at the spend cap', 'warn'], cancelled: ['Stopped', 'warn'], turns: ['Stopped at the step limit', 'warn'], refusal: ['Claude declined', 'bad'], error: ['Error', 'bad'] };
+
+if (T?.event?.listen) {
+  T.event.listen('agent-event', (ev) => {
+    const p = ev.payload || {};
+    if (p.id !== G.id) return;
+    if (p.kind === 'line') agentLine(p.text);
+    else if (p.kind === 'usage') agentUsage(p.usage);
+  });
+}
+
+function openAgent(dir, mode) {
+  $('#agent').hidden = false;
+  if (G.running) { renderAgent(); return; }
+  G.result = null; G.lines = []; G.usage = null;
+  G.model = settings.aiModel; G.effort = settings.agentEffort || 'medium'; G.cap = +settings.agentCap || 10;
+  if (mode) G.mode = mode;
+  if (dir) setAgentDir(dir);
+  else if (!G.dir) renderAgent();
+  else setAgentDir(G.dir);
+}
+
+async function setAgentDir(dir) {
+  G.dir = dir; G.scan = null; G.err = ''; G.scanning = true; G.result = null;
+  renderAgent();
+  try { G.scan = await invoke('agent_scan', { dir, effort: G.effort }); } catch (e) { G.err = String(e?.message || e); }
+  G.scanning = false;
+  if (G.scan && G.mode === 'build' && !G.scan.builder?.available) G.mode = 'cleanup';
+  renderAgent();
+}
+
+async function chooseAgentDir() {
+  let dir = null;
+  if (window.rekitWebPickSource) dir = await window.rekitWebPickSource();
+  else if (T) dir = await T.dialog.open({ directory: true, title: 'The source folder to improve (one that Export source or Recover source wrote)' });
+  if (dir) setAgentDir(dir);
+}
+
+const agentEstimate = (mode = G.mode, model = G.model) => G.scan?.estimates.find((e) => e.mode === mode && e.model === model);
+
+function agentSetupHtml() {
+  const s = G.scan;
+  const b = s?.builder;
+  const facts = G.scanning ? '<div class="more"><span class="spinner"></span>Looking at the folder…</div>'
+    : G.err ? `<p class="bad small">${esc(G.err)}</p>`
+    : s ? `<p class="small muted">${plural(s.source_files, `${s.language} file`)} · about ${kTokens(s.source_tokens)} tokens of source · ${b ? (b.available ? `build check: ${esc(b.label)}` : `<span class="warn">no build check: ${esc(b.why)}</span>`) : 'no build check for this kind of project'}</p>` : '';
+  const modes = Object.entries(AG_MODES).map(([k, [label, hint]]) => {
+    const off = k === 'build' && s && !b?.available;
+    return `<label class="ag-mode ${G.mode === k ? 'on' : ''} ${off ? 'off' : ''}"><input type="radio" name="ag-mode" value="${k}" ${G.mode === k ? 'checked' : ''} ${off ? 'disabled' : ''}><span><b>${label}</b><span class="small muted">${hint}</span>${off ? '<span class="small warn"> Needs a build check for this project (see above).</span>' : ''}</span></label>`;
+  }).join('');
+  const opt = (v, l, cur) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${l}</option>`;
+  const models = [['claude-opus-5-5', 'Claude Opus 5.5 (recommended)'], ['claude-sonnet-5-5', 'Claude Sonnet 5.5 (cheaper)'], ['claude-haiku-5-5', 'Claude Haiku 5.5 (cheapest)'], ['claude-fable-5-2', 'Claude Fable 5.2 (most capable, priciest)']];
+  if (!models.some(([m]) => m === G.model)) models.push([G.model, G.model]);
+  const controls = `<div class="row2">
+    <label class="field grow">Model<select id="ag-model" class="select">${models.map(([m, l]) => opt(m, l, G.model)).join('')}</select></label>
+    <label class="field grow">Effort<select id="ag-effort" class="select">${[['low', 'Low: cheapest'], ['medium', 'Medium (recommended)'], ['high', 'High: more thorough'], ['xhigh', 'Extra high']].map(([v, l]) => opt(v, l, G.effort)).join('')}</select></label>
+    <label class="field">Spend cap ($)<input id="ag-cap" class="mono cap-input" type="number" min="0.5" max="1000" step="0.5" value="${G.cap}"></label></div>`;
+  let est = '';
+  if (s) {
+    const e = agentEstimate();
+    const rows = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'].map((m) => agentEstimate(G.mode, m)).filter(Boolean)
+      .map((x) => `<tr class="${x.model === G.model ? 'on' : ''}" data-ag-model="${x.model}"><td>${esc(x.label)}</td><td class="n">${money(x.low)} – ${money(x.high)}</td><td class="n muted">about ${money(x.typical)}</td></tr>`).join('');
+    const capNote = e && e.high > G.cap ? `<span class="small warn">Your ${money(G.cap)} cap may stop the run before Claude finishes. Raise the cap, or pick a cheaper model or lower effort.</span>`
+      : e ? `<span class="small muted">The run stops before it could pass your ${money(G.cap)} cap, whatever happens.</span>` : '';
+    est = `<div class="ag-est">
+      ${e ? `<span class="big">Estimated cost: ${money(e.low)} – ${money(e.high)}</span><span class="small muted">Likely about ${money(e.typical)} with ${esc(e.label)} at ${esc(G.effort)} effort: Claude reads about ${kTokens(e.read_tokens)} tokens of source over roughly ${e.turns} steps.</span>`
+        : '<span class="big">No estimate for this model</span><span class="small muted">rekit doesn\'t know its price. The spend cap still applies, priced like Opus 5.5.</span>'}
+      ${capNote}
+      ${s.large ? '<span class="small warn">This project is large: Claude will focus on the program\'s own, most important code rather than read everything.</span>' : ''}
+      <table>${rows}</table>
+      <span class="small muted">Estimated from the size of the source. Real cost depends on how messy the code is and, for Make it build, how many errors there are. Prices are Anthropic's list prices per token.</span></div>`;
+  }
+  const copyName = G.dir ? `${baseName(G.dir.replace(/[\\/]$/, ''))}-ai-${G.mode === 'build' ? 'build' : 'cleanup'}` : 'a copy';
+  return `<div class="ag-folder"><span class="mono" title="${esc(G.dir || '')}">${esc(G.dir || 'No folder chosen yet')}</span><button class="secondary" id="ag-choose">${G.dir ? 'Change…' : 'Choose folder…'}</button></div>
+    ${facts}
+    <div class="ag-modes">${modes}</div>
+    ${controls}
+    ${est}
+    <label class="field">Anything Claude should know (optional)<textarea class="ag-focus" id="ag-focus" rows="2" placeholder="For example: it's a 2D platformer I wrote in 2009; the level loader is the part I care about most.">${esc(G.focus)}</textarea></label>
+    <p class="muted small">Sends the source code in this folder to Anthropic, using your API key. Claude works on a copy (<span class="mono">${esc(copyName)}</span>, next to the folder); the folder itself isn't changed. Claude can't run commands, only rekit's build check.</p>`;
+}
+
+function agentMeterHtml() {
+  const u = G.usage || { cost_usd: 0, cap_usd: G.cap };
+  const cap = u.cap_usd || G.cap;
+  const pct = Math.min(100, (100 * (u.cost_usd || 0)) / cap);
+  return `<div class="ag-meter ${pct >= 75 ? 'hot' : ''}"><span style="width:${pct.toFixed(1)}%"></span></div>
+    <span class="small"><b>${money(u.cost_usd)}</b> of ${money(cap)} · ${kTokens((u.input_tokens || 0) + (u.output_tokens || 0) + (u.cache_write_tokens || 0) + (u.cache_read_tokens || 0))} tokens (${kTokens(u.cache_read_tokens)} from cache) · ${u.requests || 0} requests</span>`;
+}
+
+const agentLineHtml = (t) => `<div class="${/^(Error|error)/.test(t) ? 'e' : /^Claude: /.test(t) ? 'c' : ''}">${esc(t)}</div>`;
+
+function renderAgent() {
+  const head = $('#ag-state');
+  const run = $('#ag-run');
+  $('#ag-open').hidden = true;
+  if (G.running) {
+    head.hidden = false; head.innerHTML = '<span class="spinner tiny"></span> running';
+    $('#ag-body').innerHTML = `<div><span class="mono strong">${esc(baseName(G.dir))}</span> <span class="muted small">· ${AG_MODES[G.mode][0]} with ${esc(modelLabel(G.model))}</span></div>
+      <div id="ag-meter">${agentMeterHtml()}</div>
+      <div class="ag-log" id="ag-log" role="log">${G.lines.map(agentLineHtml).join('')}</div>`;
+    const box = $('#ag-log'); box.scrollTop = box.scrollHeight;
+    run.textContent = 'Stop'; run.disabled = false;
+    $('#ag-foot').textContent = window.REKIT_WEB ? 'Runs on your server: you can close this tab, and Runs shows how it\'s going.' : 'Keep rekit open until it finishes.';
+    return;
+  }
+  run.textContent = 'Start';
+  if (G.result) {
+    const r = G.result;
+    const [label, cls] = AG_STOP[r.stopped] || [r.stopped, ''];
+    head.hidden = false; head.textContent = label;
+    const u = r.usage || G.usage || {};
+    const bb = r.build_before, ba = r.build_after;
+    const chip = (t, c) => `<span class="chip ${c || ''}">${t}</span>`;
+    const stats = [
+      chip(`${money(u.cost_usd)} spent`, 'chip-blue'),
+      r.files_changed != null ? chip(plural(r.files_changed, 'file') + ' changed') : '',
+      r.renames ? chip(plural(r.renames, 'rename')) : '',
+      bb || ba ? chip(`Build: ${esc(bb?.summary || '?')}${ba ? ` → ${esc(ba.summary)}` : ''}`) : '',
+    ].join('');
+    $('#ag-body').innerHTML = `<div><span class="mono strong">${esc(baseName(G.dir || ''))}</span> <span class="small ${cls}">· ${esc(label)}</span></div>
+      <div class="ag-stats">${stats}</div>
+      ${r.error ? `<p class="bad small">${esc(r.error)}</p>` : ''}
+      ${r.summary ? `<h2 class="label">CLAUDE'S SUMMARY</h2><div class="ag-summary">${esc(r.summary)}</div>` : ''}
+      ${r.dir ? `<p class="small muted">The improved copy is in <span class="mono">${esc(r.dir)}</span>. AI_REPORT.md there lists every rename and changed file.</p>` : ''}
+      ${G.lines.length ? `<details><summary class="small muted">What Claude did (${G.lines.length} steps)</summary><div class="ag-log">${G.lines.map(agentLineHtml).join('')}</div></details>` : ''}`;
+    $('#ag-open').hidden = !r.dir;
+    run.disabled = false; run.textContent = 'New run';
+    $('#ag-foot').textContent = '';
+    return;
+  }
+  head.hidden = true;
+  $('#ag-body').innerHTML = agentSetupHtml();
+  run.disabled = !G.scan || G.scanning;
+  $('#ag-foot').textContent = '';
+  $('#ag-choose').onclick = chooseAgentDir;
+  $$('[name="ag-mode"]').forEach((r) => { r.onchange = () => { G.focus = $('#ag-focus').value; G.mode = r.value; renderAgent(); }; });
+  $$('[data-ag-model]').forEach((tr) => { tr.onclick = () => { G.focus = $('#ag-focus').value; G.model = tr.dataset.agModel; renderAgent(); }; });
+  $('#ag-model').onchange = (e) => { G.focus = $('#ag-focus').value; G.model = e.target.value; renderAgent(); };
+  $('#ag-effort').onchange = (e) => { G.focus = $('#ag-focus').value; G.effort = e.target.value; if (G.dir) setAgentDir(G.dir); else renderAgent(); };
+  $('#ag-cap').onchange = (e) => { G.focus = $('#ag-focus').value; G.cap = Math.min(1000, Math.max(0.5, +e.target.value || 10)); renderAgent(); };
+}
+
+function agentLine(text) {
+  G.lines.push(text);
+  if (G.lines.length > 2000) G.lines.splice(0, G.lines.length - 2000);
+  const box = $('#ag-log');
+  if (box && G.running) {
+    const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+    box.insertAdjacentHTML('beforeend', agentLineHtml(text));
+    if (atEnd) box.scrollTop = box.scrollHeight;
+  }
+  busy(0, `Claude: ${text.slice(0, 80)}`);
+}
+function agentUsage(u) {
+  G.usage = u;
+  const m = $('#ag-meter');
+  if (m && G.running) m.innerHTML = agentMeterHtml();
+}
+
+async function startAgent() {
+  if (G.running) { stopAgent(); return; }
+  if (G.result) { G.result = null; G.lines = []; G.usage = null; setAgentDir(G.dir); return; }
+  if (!G.dir || !G.scan) return;
+  let key;
+  try { key = await invoke('ai_key_status'); } catch { key = { source: 'none' }; }
+  if (key.source === 'none') { toast('Claude needs your Anthropic API key first.', { label: 'Open Settings', run: () => act('settings') }); return; }
+  G.focus = $('#ag-focus')?.value || '';
+  G.cap = Math.min(1000, Math.max(0.5, +($('#ag-cap')?.value) || G.cap || 10));
+  const options = { mode: G.mode, model: G.model, effort: G.effort, cap_usd: G.cap, focus: G.focus };
+  G.running = true; G.lines = []; G.usage = { cost_usd: 0, cap_usd: G.cap }; G.result = null;
+  renderAgent();
+  busy(+1, `${AG_MODES[G.mode][0]} with Claude`);
+  const args = ['claude', G.mode, G.dir];
+  log(args, true, 'started');
+  const t0 = performance.now();
+  try {
+    if (window.rekitWebAgent) G.result = await window.rekitWebAgent.start(G.dir, options);
+    else {
+      G.id = ++jobSeq;
+      G.result = await invoke('agent_start', { id: G.id, dir: G.dir, options });
+    }
+    const r = G.result;
+    log(args, r.stopped === 'done', `${(AG_STOP[r.stopped] || [r.stopped])[0].toLowerCase()}, ${money(r.usage?.cost_usd)}, ${Math.round((performance.now() - t0) / 1000)} s`);
+    if ($('#agent').hidden) toast(`${AG_MODES[G.mode][0]} with Claude: ${esc((AG_STOP[r.stopped] || [r.stopped])[0].toLowerCase())}, ${money(r.usage?.cost_usd)}.`, { label: 'Show', run: () => { $('#agent').hidden = false; } });
+  } catch (e) {
+    const msg = String(e?.message || e);
+    log(args, false, msg);
+    G.result = { stopped: 'error', error: msg, summary: '', usage: G.usage };
+  } finally {
+    G.running = false; G.id = null;
+    busy(-1);
+    renderAgent();
+  }
+}
+
+function stopAgent() {
+  agentLine('Stopping…');
+  if (window.rekitWebAgent) window.rekitWebAgent.cancel();
+  else if (G.id != null) invoke('agent_cancel', { id: G.id }).catch(() => {});
 }
 
 // ------------------------------------------------------------ automatic
@@ -1266,6 +1488,7 @@ function openSettings() {
   $('#set-found').textContent = tools ? `Using rekit at ${tools.rekit}. ${tools.engine ? 'Built-in decompiler ready.' : 'Built-in decompiler not found.'} ${tools.ghidra ? 'Ghidra found at ' + tools.ghidra + '.' : 'Ghidra not installed (optional).'} ${tools.ilspy ? 'ilspycmd at ' + tools.ilspy + '.' : ''}` : '';
   $('#set-ai-model').value = settings.aiModel;
   $('#set-ai-effort').value = settings.aiEffort;
+  $('#set-agent-cap').value = settings.agentCap ?? 10;
   $('#set-key').value = '';
   showKeyStatus();
   fillUpdateSettings();
@@ -1303,6 +1526,8 @@ async function act(a) {
   else if (a === 'settings-close') $('#settings').hidden = true;
   else if (a === 'explain-close') $('#explain').hidden = true;
   else if (a === 'automatic') { $('#auto').hidden = false; renderAuto(); }
+  else if (a === 'agent') { $('#settings').hidden = true; openAgent(); }
+  else if (a === 'agent-close') $('#agent').hidden = true;
   else if (a === 'auto-close') { if (!A.running) $('#auto').hidden = true; else toast('Stop the run first, or let it finish.'); }
   else if (a === 'about') toast(`rekit ${esc($('#version').textContent)}: a small reverse-engineering toolkit for your own programs. MIT licensed.`);
 }
@@ -1384,6 +1609,9 @@ function wire() {
   $('#recover-drop').onclick = () => act('recover');
   $('#rec-run').onclick = runRecover;
   $('#rec-open').onclick = () => R.out && invoke('open_folder', { path: R.out });
+  $('#rec-agent').onclick = () => { if (R.out) { $('#recover').hidden = true; openAgent(R.out); } };
+  $('#ag-run').onclick = startAgent;
+  $('#ag-open').onclick = () => G.result?.dir && invoke('open_folder', { path: G.result.dir });
   $('#rec-where').onclick = async () => {
     if (!T) return;
     const dir = await T.dialog.open({ directory: true, title: 'Where should the source go?' });
@@ -1412,7 +1640,8 @@ function wire() {
       try { await invoke('ai_set_key', { key: $('#set-key').value }); $('#set-key').value = ''; } catch (e) { toast(esc(String(e))); return; }
     }
     settings = { ghidra: $('#set-ghidra').value.trim(), ilspy: $('#set-ilspy').value.trim(), engine: $('#set-engine').value,
-      aiModel: $('#set-ai-model').value, aiEffort: $('#set-ai-effort').value, updates: $('#set-updates').checked };
+      aiModel: $('#set-ai-model').value, aiEffort: $('#set-ai-effort').value, updates: $('#set-updates').checked,
+      agentEffort: settings.agentEffort || 'medium', agentCap: Math.min(1000, Math.max(0.5, +$('#set-agent-cap').value || 10)) };
     store.set('settings', settings);
     $('#settings').hidden = true;
     tabs.forEach((t) => t.cache.clear());
@@ -1431,7 +1660,7 @@ function wire() {
     else if (e.ctrlKey && k === 'j') { e.preventDefault(); toggleLog(); }
     else if (!typing && !e.ctrlKey && !e.altKey && S.file && S.view === 'cfg' && (k === 'b' || k === 'c')) setGraphMode(k === 'b' ? 'blocks' : 'calls');
     else if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#goto').focus(); $('#goto').select(); }
-    else if (e.key === 'Escape') { closeMenus(); if (!$('#explain').hidden) $('#explain').hidden = true; else if (!$('#whatsnew').hidden) $('#whatsnew').hidden = true; else if (!$('#settings').hidden) $('#settings').hidden = true; else if (!$('#recover').hidden) act('recover-close'); else if (!$('#auto').hidden) act('auto-close'); }
+    else if (e.key === 'Escape') { closeMenus(); if (!$('#agent').hidden) $('#agent').hidden = true; else if (!$('#explain').hidden) $('#explain').hidden = true; else if (!$('#whatsnew').hidden) $('#whatsnew').hidden = true; else if (!$('#settings').hidden) $('#settings').hidden = true; else if (!$('#recover').hidden) act('recover-close'); else if (!$('#auto').hidden) act('auto-close'); }
     else if (!typing && S.file && ['1', '2', '3', '4'].includes(e.key)) { S.view = ['c', 'asm', 'cfg', 'hex'][+e.key - 1]; renderView(); }
   });
 

@@ -186,7 +186,7 @@ even when nothing changed). Status: `systemctl list-timers rekit-update.timer`,
 | restart | `docker compose restart` |
 | stop / start | `docker compose down` / `docker compose up -d` |
 | change password | edit `REKIT_PASSWORD` in `.env`, then `docker compose up -d` (signs everyone out) |
-| set Explain's Anthropic key | owner pastes it in Settings › AI on the site (preferred), or `ANTHROPIC_API_KEY=` in `.env` + `docker compose up -d` |
+| set the Anthropic key (Explain, Clean up, Make it build) | owner pastes it in Settings › AI on the site (preferred), or `ANTHROPIC_API_KEY=` in `.env` + `docker compose up -d` |
 | update Rekit now | `./update.sh --apply` (or Settings › Updates › Update now on the site) |
 | see / delete stored files | owner uses **Files** on the site; folders untouched for `REKIT_KEEP_DAYS` (default 30) are deleted automatically |
 | free all disk (deletes every upload and result) | `docker compose exec rekit sh -c 'rm -rf /data/files/* /data/out/* /data/runs/*'` |

@@ -20,6 +20,8 @@ serde_json = "1"
 # Explain (src/ai.rs): HTTPS to the Anthropic API, and the API key in the OS credential store.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }
+# Clean up / Make it build (src/agent_core.rs): waiting on the API while watching for Stop.
+tokio = { version = "1", features = ["macros", "time", "rt"] }
 
 [profile.release]
 opt-level = "s"

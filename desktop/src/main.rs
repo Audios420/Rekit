@@ -5,11 +5,15 @@
 //! window shows exactly what `rekit` prints, and the engine stays a single,
 //! tested program. Only rekit's own analysis commands can be run.
 //!
-//! The one exception is Explain (ai.rs), which asks Claude about a function
-//! when you click it, with your own Anthropic API key.
+//! The exceptions are the AI features, which use your own Anthropic API key:
+//! Explain (ai.rs) asks Claude about one function when you click it, and
+//! Clean up / Make it build (agent.rs) let Claude work through a recovered
+//! source folder, on a copy, within a spend cap you set.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent;
+mod agent_core;
 mod ai;
 mod ai_core;
 
@@ -471,6 +475,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Runs::default())
+        .manage(agent::AgentRuns::default())
         .invoke_handler(tauri::generate_handler![
             rekit,
             rekit_stream,
@@ -483,6 +488,9 @@ fn main() {
             ai::ai_key_status,
             ai::ai_set_key,
             ai::ai_clear_key,
+            agent::agent_scan,
+            agent::agent_start,
+            agent::agent_cancel,
             app_info,
             open_release
         ])
