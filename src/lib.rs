@@ -14,6 +14,7 @@
 //! - [`project`]: your renames and comments, saved beside the binary
 //! - [`recover`]: drop in a program, get its source back (picks the right path per file type)
 //! - [`unpack`]: take the programs out of a .zip (Automatic accepts zips)
+//! - [`installer`]: installers and archives (Inno Setup, NSIS, .7z, .cab, .msi, DOS self-extractors)
 //! - [`zip`], [`inflate`], [`marshal`]: readers for zips, zlib and Python marshal data
 
 pub mod analysis;
@@ -25,6 +26,7 @@ pub mod disasm;
 pub mod export;
 pub mod hash;
 pub mod inflate;
+pub mod installer;
 pub mod json;
 pub mod marshal;
 pub mod mcp;

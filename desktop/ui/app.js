@@ -214,7 +214,7 @@ async function loadTools() {
 async function browse(multiple) {
   if (!T) return null;
   return T.dialog.open({ multiple, directory: false, title: multiple ? 'Files to analyze' : 'Open a program',
-    filters: [{ name: 'Programs', extensions: ['exe', 'dll', 'so', 'elf', 'bin', 'out', 'jar', 'class', 'pyc', 'zip', 'love', 'apk', 'aab', 'xapk', 'apks', 'apkm', 'dex'] }, { name: 'All files', extensions: ['*'] }] });
+    filters: [{ name: 'Programs', extensions: ['exe', 'dll', 'com', 'so', 'elf', 'bin', 'out', 'jar', 'class', 'pyc', 'zip', 'love', 'apk', 'aab', 'xapk', 'apks', 'apkm', 'dex', '7z', 'rar', 'cab', 'msi', 'lzh', 'arj'] }, { name: 'All files', extensions: ['*'] }] });
 }
 
 // ------------------------------------------------------------ tabs
@@ -1041,7 +1041,7 @@ const R = { file: null, det: null, out: null, running: false };
 const FIDELITY = {
   original: ['Original source', 'ok'],
   'near-original': ['Near-original source', 'ok'],
-  reconstruction: ['Reconstructed C, not the original', 'warn'],
+  reconstruction: ['Reconstructed, not the original', 'warn'],
   none: ['No source', 'bad'],
 };
 
@@ -1390,22 +1390,29 @@ function addAutoFiles(paths) {
 // A .zip in the list is unpacked into the run folder (`rekit unzip`, which only
 // takes out programs and refuses unsafe names and zip bombs), and the programs
 // it held join the list right after it.
+// Installers and archives (.exe, .7z, .rar, .cab, .msi, DOS .lzh/.arj) are
+// looked into the same way; a program that isn't one stays as it is.
 const isZip = (p) => /\.zip$/i.test(p);
+const maybeArchive = (p) => /\.(exe|7z|rar|cab|msi|lzh|lha|arj)$/i.test(p);
 async function expandZips() {
   for (let i = 0; i < A.files.length; i++) {
     const f = A.files[i];
-    if (!isZip(f.path) || A.stop) continue;
-    f.status = 'running'; f.detail = 'Unzipping…'; renderAuto();
+    const zip = isZip(f.path);
+    if (!(zip || maybeArchive(f.path)) || A.stop) continue;
+    f.status = 'running'; f.detail = zip ? 'Unzipping…' : 'Looking inside…'; renderAuto();
     try {
-      const j = await runJson(['unzip', f.path, '--out', A.dir + sep + stemOf(f.path) + '-unzipped'], `Automatic: unzip ${baseName(f.path)}`);
+      const args = ['unzip', f.path, '--out', A.dir + sep + stemOf(f.path) + '-unzipped'];
+      if (!zip) args.push('--if-archive');
+      const j = await runJson(args, `Automatic: unpack ${baseName(f.path)}`);
+      if (j.archive === false) { f.status = 'queued'; f.detail = ''; renderAuto(); continue; }
       const progs = (j.programs || []).map((p) => ({ path: p.path, status: 'queued', detail: '', lines: [] }));
       f.status = progs.length ? 'done' : 'failed';
-      f.detail = 'zip: ' + j.summary;
-      f.lines = [`- **Unzipped:** ${j.summary}`];
+      f.detail = (zip ? 'zip: ' : '') + j.summary;
+      f.lines = [`- **${zip ? 'Unzipped' : 'Unpacked'}:** ${j.summary}`];
       A.files.splice(i + 1, 0, ...progs);
       i += progs.length;
     } catch (e) {
-      f.status = 'failed'; f.detail = 'unzip: ' + e.message; f.lines = [`- **unzip** failed: ${e.message}`];
+      f.status = 'failed'; f.detail = (zip ? 'unzip: ' : 'unpack: ') + e.message; f.lines = [`- **${zip ? 'unzip' : 'unpack'}** failed: ${e.message}`];
     }
     renderAuto();
   }

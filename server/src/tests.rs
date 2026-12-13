@@ -260,7 +260,10 @@ case "$1" in
   strings) echo '[{"text":"hi"}]' ;;
   imports) echo '[{"name":"puts","library":"libc.so.6"}]' ;;
   export) mkdir -p "$4"; echo "decompiling 2 functions" >&2; echo '{"functions":2,"compile":2}' ;;
-  unzip) mkdir -p "$4"; cp "$2" "$4/inner.exe"; echo "{\"ok\":true,\"summary\":\"1 program (inner.exe)\",\"programs\":[{\"name\":\"inner.exe\",\"path\":\"$4/inner.exe\"}]}" ;;
+  unzip) case "$2" in
+      *.zip|*setup*) mkdir -p "$4"; cp "$2" "$4/inner.exe"; echo "{\"ok\":true,\"archive\":true,\"summary\":\"1 program (inner.exe)\",\"programs\":[{\"name\":\"inner.exe\",\"path\":\"$4/inner.exe\"}]}" ;;
+      *) echo '{"ok":true,"archive":false}' ;;
+    esac ;;
   decompile) for i in 1 2 3 4 5 6 7 8; do echo "step $i" >&2; sleep 0.25; done; echo '{"ok":true}' ;;
   *) echo '{}' ;;
 esac
@@ -397,6 +400,38 @@ async fn automatic_unpacks_zips() {
     assert!(files[1]["path"].as_str().unwrap().ends_with("rekit-unzipped/inner.exe"));
     assert_eq!(files[1]["status"], "done");
     assert_eq!(files[1]["detail"], "ELF x86-64 native");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[tokio::test]
+async fn automatic_unpacks_installers_and_keeps_programs() {
+    let d = tmpdir("autoinst");
+    let a = app_with(&d, fake_rekit(&d));
+    let tok = sign_in(&a).await;
+    let dir = a.cfg.data.join("files/i");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (game, setup) = (dir.join("game.exe"), dir.join("setup.exe"));
+    std::fs::write(&game, b"MZ").unwrap();
+    std::fs::write(&setup, b"MZ").unwrap();
+    let files = json!([game.display().to_string(), setup.display().to_string()]);
+    let r = invoke_json(&a, &tok, "auto_start", json!({ "files": files, "steps": ["info", "report"] })).await;
+    let id = r["job"]["id"].as_u64().unwrap();
+    for _ in 0..50 {
+        if invoke_json(&a, &tok, "job_log", json!({ "id": id })).await["job"]["state"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let log = invoke_json(&a, &tok, "job_log", json!({ "id": id })).await;
+    assert_eq!(log["job"]["state"], "done", "{log}");
+    let files = log["job"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3, "{log}");
+    // An ordinary program is analyzed as it is...
+    assert_eq!(files[0]["detail"], "ELF x86-64 native");
+    // ...an installer is unpacked, and what was inside follows it.
+    assert_eq!(files[1]["detail"], "1 program (inner.exe)");
+    assert!(files[2]["path"].as_str().unwrap().ends_with("setup-unzipped/inner.exe"));
+    assert_eq!(files[2]["detail"], "ELF x86-64 native");
     let _ = std::fs::remove_dir_all(d);
 }
 

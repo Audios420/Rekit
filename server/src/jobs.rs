@@ -557,25 +557,47 @@ fn is_zip(path: &str) -> bool {
     path.to_ascii_lowercase().ends_with(".zip")
 }
 
-/// Unpack each .zip in the list (`rekit unzip`, into the run folder) and put
-/// the programs it holds in the list right after it. The zip's own row says
-/// what came out, or what was inside when there were no programs.
+/// Files that may be an installer or archive: rekit looks inside to tell.
+fn maybe_archive(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    [".exe", ".7z", ".rar", ".cab", ".msi", ".lzh", ".lha", ".arj"].iter().any(|e| p.ends_with(e))
+}
+
+/// Unpack each .zip, installer and archive in the list (`rekit unzip`, into
+/// the run folder) and put the programs it holds in the list right after it.
+/// Its own row says what came out, or what was inside when there were no
+/// programs. Programs that turn out not to be installers stay as they are.
 async fn expand_zips(app: &Shared, cell: &Arc<Cell>, dir: &str) {
     let mut i = 0;
     while i < cell.snapshot().files.len() {
         let path = cell.snapshot().files[i].path.clone();
-        if !is_zip(&path) || cell.cancelled() {
+        let zip = is_zip(&path);
+        if !(zip || maybe_archive(&path)) || cell.cancelled() {
             i += 1;
             continue;
         }
         cell.update(|j| {
             j.files[i].status = "running".into();
-            j.files[i].detail = "Unzipping…".into();
+            j.files[i].detail = if zip { "Unzipping…" } else { "Looking inside…" }.into();
         });
         let stem = base(&path).rsplit_once('.').map(|(s, _)| s).filter(|s| !s.is_empty()).unwrap_or("zip");
         let out = format!("{dir}/{stem}-unzipped");
-        let a: Vec<String> = vec!["unzip".into(), path.clone(), "--out".into(), out, "--json".into()];
+        let mut a: Vec<String> = vec!["unzip".into(), path.clone(), "--out".into(), out, "--json".into()];
+        if !zip {
+            a.push("--if-archive".into());
+        }
         let r = parse_json(&run_proc(app, cell, &a, |_| {}).await);
+        if let Ok(v) = &r {
+            if v["archive"].as_bool() == Some(false) {
+                // An ordinary program: analyze it like any other.
+                cell.update(|j| {
+                    j.files[i].status = "queued".into();
+                    j.files[i].detail = String::new();
+                });
+                i += 1;
+                continue;
+            }
+        }
         let (status, detail, programs) = match r {
             Ok(v) => {
                 let summary = v["summary"].as_str().unwrap_or("").to_string();
@@ -584,9 +606,9 @@ async fn expand_zips(app: &Shared, cell: &Arc<Cell>, dir: &str) {
                     .map(|a| a.iter().filter_map(|p| p["path"].as_str().map(String::from)).collect())
                     .unwrap_or_default();
                 let status = if progs.is_empty() { "failed" } else { "done" };
-                (status, format!("zip: {summary}"), progs)
+                (status, if zip { format!("zip: {summary}") } else { summary }, progs)
             }
-            Err(e) => ("failed", format!("unzip: {e}"), vec![]),
+            Err(e) => ("failed", format!("{}: {e}", if zip { "unzip" } else { "unpack" }), vec![]),
         };
         cell.push_line(format!("{}: {detail}", base(&path)));
         let n = programs.len();
@@ -594,7 +616,7 @@ async fn expand_zips(app: &Shared, cell: &Arc<Cell>, dir: &str) {
             let f = &mut j.files[i];
             f.status = status.into();
             f.detail = detail.clone();
-            f.lines = vec![format!("- **Unzipped:** {}", detail.trim_start_matches("zip: "))];
+            f.lines = vec![format!("- **{}:** {}", if zip { "Unzipped" } else { "Unpacked" }, detail.trim_start_matches("zip: "))];
             for (k, p) in programs.iter().enumerate() {
                 j.files.insert(i + 1 + k, FileStat { path: p.clone(), status: "queued".into(), detail: String::new(), lines: vec![] });
             }

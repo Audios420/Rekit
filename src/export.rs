@@ -134,6 +134,13 @@ typedef void code();
 #define __vectorcall
 #define __pascal
 #endif
+/* 16-bit DOS / Windows 3.x conventions: near and far calls, which a flat
+   32/64-bit build doesn't have. */
+#define __stdcall16near
+#define __stdcall16far
+#define __cdecl16near
+#define __cdecl16far
+#define __regcall
 
 /* ---- things Ghidra emits for instructions with no C equivalent ---- */
 #define halt_baddata() __builtin_trap()
@@ -1292,6 +1299,11 @@ fn known_types() -> HashSet<String> {
         "__fastcall",
         "__vectorcall",
         "__pascal",
+        "__stdcall16near",
+        "__stdcall16far",
+        "__cdecl16near",
+        "__cdecl16far",
+        "__regcall",
         "size_t",
         "ptrdiff_t",
         "intptr_t",

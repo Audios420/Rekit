@@ -270,6 +270,9 @@ Recover source…). rekit works out what the program was made with and takes the
 | Java .jar / .class, or a jar wrapped in an .exe (Launch4j) | `.java` files via Vineflower or CFR | near-original |
 | Scripts packed into an .exe or zip (LÖVE `.love`, Lua, JS, Python source) | the files themselves | original |
 | Native C/C++, VB6 native, Delphi, Go… | C project via the built-in decompiler (as `export`) | reconstruction |
+| MS-DOS `.exe` (16-bit real mode), 16-bit Windows 3.x / OS/2 (NE) | C project via the built-in decompiler's 16-bit mode; addresses read as segment:offset (`0x10000234` is 1000:0234), Windows 3.x API calls by name | reconstruction |
+| 32-bit DOS-extender programs (DOS/4GW, LE/LX), VxDs | C project via the built-in decompiler (globals can read as 0: LE fixups aren't applied yet) | reconstruction |
+| Installers and archives: Inno Setup, NSIS, self-extracting zip/7z/RAR/cabinet (IExpress), `.7z`, `.rar`, `.cab`, `.msi`, DOS self-extractors (PKSFX, LHA, ARJ) | unpacked into `files/`, then the main program inside is recovered into `<name>-source/` | whatever the program inside allows |
 | Unity IL2CPP | nothing to recover as C#; says what to use instead | — |
 | Android app: `.apk`, `.aab`, `.xapk`/`.apks`/`.apkm`, `.dex` | Android Studio project via jadx (Java source from Java or Kotlin, decoded manifest and resources), plus apktool's smali when installed | near-original |
 | Android + Unity (Mono) or Xamarin / .NET MAUI | the Java shell, plus a C# project per app assembly via ILSpy (compressed Xamarin assembly stores are unpacked) | near-original |
@@ -297,6 +300,13 @@ pycdc (any version; build it from https://github.com/zrax/pycdc and put `pycdc.e
 Android apps, Java plus jadx (unzip its release into that `tools` folder, put `jadx` on
 PATH, or pass `--jadx PATH`), and optionally apktool (`apktool.jar` in the same places, or
 `--apktool PATH`) and hermes-dec (`pip install hermes-dec`, or `--hermes PATH`).
+Installers and archives need innoextract (Inno Setup; https://constexpr.org/innoextract)
+or 7-Zip (everything else) on PATH; self-extracting zips need nothing. Inno Setup 6.4 and
+newer is ahead of innoextract 1.9, so for those, install the program and recover the
+installed .exe. Old `INSTALL.EXE` / `SETUP.EXE` files from floppies and CDs are usually the
+installer program itself, with the real program in the other files on the disk: zip the
+whole disk and drop the zip into Automatic. Automatic unpacks every zip, installer and
+archive it's given, then runs on the programs that come out.
 `--detect` lists what's found. Without the tool, rekit still extracts everything it can
 (the .pyc files, the jar) and `RECOVERY.md` says what to install.
 
@@ -374,6 +384,8 @@ src/
   binary/mod.rs    format-neutral model: Binary, Section, Import, Symbol
   binary/pe.rs     PE/PE32+: headers, sections, imports, exports, .NET detection, hints
   binary/elf.rs    ELF32/64, both endians: sections, symbols, versioned imports
+  binary/mz.rs     MS-DOS MZ, 16-bit Windows/OS2 NE (imports, exports, fixups), LE/LX objects
+  installer.rs     installers and archives: identify, unpack (innoextract / 7-Zip / own zip reader)
   strings.rs       ASCII and UTF-16LE string scanner
   decode.rs        decoder interface (length, flow, targets) + iced-x86 backend
   analysis.rs      function discovery, no-return inference, jump tables, basic blocks, xrefs
@@ -417,6 +429,8 @@ tests/mcp.rs       the MCP server spoken to like an AI client: handshake, tools,
                    folder limits (../, absolute paths, links), bad requests
 tests/recover.rs   recover end to end: a PyInstaller bundle built byte for byte, LÖVE and
                    Launch4j-style exes, Unity, fake decompilers, damaged-bundle fuzzing
+tests/old_formats.rs  hand-built DOS and NE programs, 16-bit branches, self-extracting zips,
+                   .7z archives (when 7-Zip is installed), hostile old headers
 tests/batch.rs     batch runs end to end: plan, skip-finished, --force, foreach
                    injection rejection, refused rules, lock, timeouts
 engine/             rekit-decomp: Ghidra's C++ decompiler (vendored, Apache 2.0) + rekit_decomp.cc driver
