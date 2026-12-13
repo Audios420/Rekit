@@ -2,6 +2,7 @@
 // (window.__TAURI__), so the window's screens (app.js) run unchanged.
 //   invoke(cmd)      -> POST /api/invoke/<cmd> on the rekit-web server
 //   rekit_stream     -> the same, read line by line as rekit prints progress
+//   long runs        -> a job on the server, followed with short requests (Runs)
 //   dialog.open      -> pick files and upload them (or make a new output folder)
 //   drag and drop    -> files dropped on the page are uploaded the same way
 //   open_folder      -> downloads the folder as a .zip
@@ -24,9 +25,23 @@
     document.getElementById('web-signin').onclick = () => { location.href = '/login'; };
   }
 
+  // What a proxy in front of the server (Cloudflare, Caddy) says when rekit-web
+  // didn't answer in time or isn't running, in words.
+  const PROXY = {
+    502: "The rekit server isn't answering (HTTP 502). It may be restarting; try again in a minute.",
+    503: "The rekit server isn't answering (HTTP 503). It may be restarting; try again in a minute.",
+    504: 'The server took too long to answer (HTTP 504). If this was a long run, it may still be going on the server: check Runs.',
+    520: 'The rekit server gave an answer Cloudflare could not read (HTTP 520). Try again; if it keeps happening, check the server.',
+    521: "Cloudflare couldn't reach the rekit server (HTTP 521). It may be restarting; try again in a minute.",
+    522: "Cloudflare couldn't reach the rekit server in time (HTTP 522). It may be restarting; try again in a minute.",
+    523: "Cloudflare couldn't reach the rekit server (HTTP 523). Check that the server is running.",
+    524: "The server took longer than Cloudflare waits (100 seconds) to answer (HTTP 524). If this was a long run, it's probably still going on the server: check Runs.",
+  };
+
   async function errorText(r) {
     if (r.status === 401) signedOut();
-    try { const j = await r.json(); return j.error || `HTTP ${r.status}`; } catch { return `HTTP ${r.status}`; }
+    try { const j = await r.json(); if (j.error) return j.error; } catch { /* a proxy's own page */ }
+    return PROXY[r.status] || `HTTP ${r.status}`;
   }
 
   async function call(cmd, args) {
@@ -37,7 +52,52 @@
       throw `Couldn't reach the rekit server (${e.message || e}).`;
     }
     if (!r.ok) throw await errorText(r);
-    return r.json();
+    // A slow answer comes as spaces while the server works, then the JSON; a
+    // failure that late is marked inside it (server/src/keepalive.rs).
+    let j;
+    try { j = await r.json(); } catch { throw 'The connection to the server closed before it answered. If this was a long run, check Runs.'; }
+    if (r.headers.get('x-rekit-slow') && j && typeof j === 'object' && '__rekit_error' in j) throw j.__rekit_error;
+    return j;
+  }
+
+  // ---------------------------------------------------------- long runs
+  // Recover, Export source and Decompile can take many minutes on a big file,
+  // longer than Cloudflare and other proxies keep a request open. So they start
+  // as a job on the server (it shows in Runs and keeps going if this tab closes)
+  // and the page follows it with short requests, retrying through network
+  // blips and a phone going to sleep.
+  const LONG = ['decompile', 'export', 'recover'];
+  const isLong = (args) => LONG.includes(args?.[0]) && !args.includes('--detect');
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+
+  async function followJob(id, clientId) {
+    let next = 0;
+    let since = 0; // when the server stopped answering
+    for (;;) {
+      let r;
+      try {
+        r = await call('job_log', { id, from: next });
+        since = 0;
+      } catch (e) {
+        const msg = String(e);
+        if (/no longer kept/.test(msg) || document.getElementById('web-signedout')) throw msg;
+        since = since || Date.now();
+        // Keep trying for a good while: the run itself keeps going on the server.
+        if (Date.now() - since > 5 * 60 * 1000) throw `Lost touch with the rekit server (${msg}). The run keeps going there: open Runs to see how it ends.`;
+        await sleep(3000);
+        continue;
+      }
+      if (clientId != null) for (const text of r.lines || []) emit('rekit-line', { id: clientId, text });
+      next = r.next ?? next;
+      if (r.result) return r.result;
+      await sleep(document.hidden ? 4000 : (r.lines || []).length ? 700 : 1500);
+    }
+  }
+
+  async function longRun(args, clientId) {
+    const r = await call('job_start', { args, id: clientId ?? undefined });
+    if (clientId != null) for (const text of r.lines || []) emit('rekit-line', { id: clientId, text });
+    return followJob(r.job.id, clientId);
   }
 
   // rekit's progress lines arrive as they're printed; the last line is the result.
@@ -82,7 +142,8 @@
   async function invoke(cmd, args) {
     if (cmd === 'open_folder') { download(args.path); return null; }
     if (cmd === 'open_release') { window.open(args.url, '_blank', 'noopener'); return null; }
-    if (cmd === 'rekit_stream') return stream(args);
+    if (cmd === 'rekit_stream') return isLong(args.args) ? longRun(args.args, args.id) : stream(args);
+    if (cmd === 'rekit' && isLong(args.args)) return longRun(args.args, null);
     return call(cmd, args);
   }
 
@@ -207,7 +268,7 @@
   });
 
   // For web-panels.js.
-  window.rekitWeb = { call, h, download };
+  window.rekitWeb = { call, h, download, followJob };
 
   window.__TAURI__ = {
     core: { invoke },
