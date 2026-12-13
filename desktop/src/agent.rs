@@ -27,16 +27,22 @@ struct AgentEvent {
 }
 
 #[tauri::command]
-pub async fn agent_scan(dir: String, effort: Option<String>) -> Result<Scan, String> {
+pub async fn agent_scan(app: tauri::AppHandle, dir: String, effort: Option<String>) -> Result<Scan, String> {
     let effort = effort.unwrap_or_else(|| "medium".into());
-    tauri::async_runtime::spawn_blocking(move || agent_core::scan(&PathBuf::from(dir), &effort))
-        .await
-        .map_err(|e| e.to_string())?
+    let list = crate::ai::provider_list(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        agent_core::scan(&PathBuf::from(dir), &effort).map(|mut s| {
+            agent_core::add_provider_estimates(&mut s, &list, &effort);
+            s
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn agent_start(app: tauri::AppHandle, id: u64, dir: String, options: AgentOptions) -> Result<Outcome, String> {
-    let key = crate::ai::api_key().ok_or("No API key yet. Add one in Settings › AI.")?;
+    let (chain, skipped) = crate::ai::chain(&app, &options.start);
     {
         let runs = app.state::<AgentRuns>();
         if !runs.live.lock().unwrap().insert(id) {
@@ -50,7 +56,7 @@ pub async fn agent_start(app: tauri::AppHandle, id: u64, dir: String, options: A
         let _ = app3.emit("agent-event", AgentEvent { id, event: e });
     };
     let ctl = Control { cancelled: &cancelled, event: &event };
-    let r = agent_core::run(&key, &PathBuf::from(dir), &options, &ctl).await;
+    let r = agent_core::run(&chain, &skipped, &PathBuf::from(dir), &options, &ctl).await;
     let runs = app.state::<AgentRuns>();
     runs.live.lock().unwrap().remove(&id);
     runs.stop.lock().unwrap().remove(&id);

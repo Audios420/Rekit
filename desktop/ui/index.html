@@ -277,19 +277,22 @@
       </div>
       <p class="muted small" id="set-found"></p>
       <h2 class="label set-sec">AI (EXPLAIN, CLEAN UP, MAKE IT BUILD)</h2>
-      <label class="field">Anthropic API key
-        <span class="row2"><input id="set-key" class="mono" type="password" placeholder="sk-ant-…" autocomplete="off" spellcheck="false"><button class="secondary" id="set-key-save">Save key</button><button class="secondary" id="set-key-clear">Remove</button></span>
-      </label>
-      <p class="muted small" id="set-key-status"></p>
+      <div class="field">Agents, tried in this order
+        <span class="muted small">When one runs out of credit or quota, hits a rate limit or its own cap, rekit pauses, writes HANDOFF.md (what's done, where things stand, what's left) and carries on with the next. Explain tries them in the same order.</span>
+      </div>
+      <div id="set-agents" class="agents"></div>
+      <div class="row2 agents-add">
+        <select id="set-agent-preset" class="select">
+          <option value="claude">Another Claude model (Anthropic API)</option>
+          <option value="openai">OpenAI</option>
+          <option value="openrouter">OpenRouter</option>
+          <option value="ollama">Ollama (local)</option>
+          <option value="lmstudio">LM Studio (local)</option>
+          <option value="custom">Other OpenAI-compatible service</option>
+        </select>
+        <button class="secondary" id="set-agent-add">Add agent</button>
+      </div>
       <div class="row2">
-        <label class="field grow">Model
-          <select id="set-ai-model" class="select">
-            <option value="claude-opus-5-5">Claude Opus 5.5 (recommended)</option>
-            <option value="claude-sonnet-5-5">Claude Sonnet 5.5 (cheaper)</option>
-            <option value="claude-haiku-5-5">Claude Haiku 5.5 (cheapest, quickest)</option>
-            <option value="claude-fable-5-2">Claude Fable 5.2 (most capable, priciest)</option>
-          </select>
-        </label>
         <label class="field grow">Effort
           <select id="set-ai-effort" class="select">
             <option value="low">Low: quick</option>
@@ -298,10 +301,10 @@
           </select>
         </label>
       </div>
-      <label class="field">Spend cap for each Clean up or Make it build run (US dollars)
+      <label class="field">Spend cap for each Clean up or Make it build run, all agents together (US dollars)
         <span class="row2"><input id="set-agent-cap" class="mono cap-input" type="number" min="0.5" max="1000" step="0.5" value="10"><span class="muted small">A run stops before it could spend more. You can change it for each run too.</span></span>
       </label>
-      <p class="muted small">Explain sends the function's decompiled code, disassembly and the names of its callers and callees to Anthropic, only when you click it. Clean up and Make it build send the source folder you pick. Your key is kept in Windows Credential Manager, not in your project files. Get a key at console.anthropic.com.</p>
+      <p class="muted small">Explain sends the function's decompiled code, disassembly and the names of its callers and callees to the first agent that answers, only when you click it. Clean up and Make it build send the source folder you pick. Keys are kept in Windows Credential Manager (on the web version: on the server, readable only by rekit), never in your project files, and never shown again. Get an Anthropic key at console.anthropic.com.</p>
     </div>
     <div class="dialog-foot">
       <div class="grow"></div>

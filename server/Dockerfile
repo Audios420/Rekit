@@ -23,7 +23,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src src
 COPY web web
 COPY engine engine
-COPY desktop/src/ai_core.rs desktop/src/agent_core.rs desktop/src/
+COPY desktop/src/ai_core.rs desktop/src/agent_core.rs desktop/src/providers.rs desktop/src/
 COPY desktop/ui desktop/ui
 COPY server/Cargo.toml server/Cargo.lock* server/
 COPY server/src server/src

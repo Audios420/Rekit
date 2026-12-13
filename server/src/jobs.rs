@@ -806,13 +806,24 @@ pub fn agent_dir(app: &Shared, dir: &str) -> Result<std::path::PathBuf, String> 
 
 /// Clean up or Make it build as a job: it keeps going after the tab closes,
 /// shows in Runs with what it has cost so far, and Cancel stops it.
-pub fn start_agent(app: &Shared, key: String, dir: std::path::PathBuf, opts: crate::agent_core::AgentOptions) -> Result<Arc<Cell>, String> {
-    let what = if opts.mode == "build" { "Make it build" } else { "Clean up" };
+pub fn start_agent(app: &Shared, dir: std::path::PathBuf, opts: crate::agent_core::AgentOptions) -> Result<Arc<Cell>, String> {
+    let (chain, skipped) = crate::keys::chain(app, &opts.start);
+    let first = chain.first().ok_or_else(|| {
+        let why = if skipped.is_empty() { String::new() } else { format!(" ({})", skipped.join("; ")) };
+        format!("No AI agent is ready. Add an API key or an agent in Settings › AI.{why}")
+    })?;
+    let what = match (opts.resume, opts.mode.as_str()) {
+        (true, _) => "Resume",
+        (_, "build") => "Make it build",
+        _ => "Clean up",
+    };
+    let who = first.provider.name.clone();
+    let model = first.provider.model.clone();
     let cell = app.tasks.add(Job {
         id: 0,
         kind: "agent".into(),
-        label: format!("{what} with Claude: {}", base(&dir.display().to_string())),
-        args: vec![dir.display().to_string(), opts.mode.clone(), opts.model.clone()],
+        label: format!("{what} with {who}: {}", base(&dir.display().to_string())),
+        args: vec![dir.display().to_string(), opts.mode.clone(), model],
         file: None,
         out: None,
         started: now(),
@@ -844,7 +855,7 @@ pub fn start_agent(app: &Shared, key: String, dir: std::path::PathBuf, opts: cra
             crate::agent_core::Event::Usage { usage } => c4.update(|j| j.usage = Some(usage)),
         };
         let ctl = crate::agent_core::Control { cancelled: &cancelled, event: &event };
-        let r = crate::agent_core::run(&key, &dir, &opts, &ctl).await;
+        let r = crate::agent_core::run(&chain, &skipped, &dir, &opts, &ctl).await;
         let out = match r {
             Ok(o) => {
                 c2.update(|j| {

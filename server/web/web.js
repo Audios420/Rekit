@@ -356,6 +356,39 @@
     refreshUpdates();
   }
 
+  // ---------------------------------------------------------- Settings › Claude connector
+  // rekit as a custom connector in Claude (server/src/mcp.rs and oauth.rs).
+  function wireConnector() {
+    const settings = document.getElementById('settings');
+    const body = settings && settings.querySelector('.dialog-body');
+    if (!body) return;
+    const sec = document.createElement('div');
+    sec.className = 'column';
+    sec.innerHTML = '<h2 class="label set-sec">CLAUDE CONNECTOR</h2>'
+      + '<p class="small">Use rekit from Claude with your own Claude plan: in Claude, open <b>Settings › Connectors › Add custom connector</b>, name it rekit, and paste this address. Claude then sends you here to approve it with rekit\'s password.</p>'
+      + '<span class="row2"><input id="web-mcp-url" class="mono" readonly><button class="secondary" id="web-mcp-copy">Copy</button></span>'
+      + '<span class="muted small" id="web-mcp-note"></span><div class="small" id="web-mcp-clients"></div>';
+    body.appendChild(sec);
+    const fill = async () => {
+      let r;
+      try { r = await call('mcp_info', {}); } catch (e) { document.getElementById('web-mcp-note').textContent = String(e.message || e); return; }
+      document.getElementById('web-mcp-url').value = r.url;
+      document.getElementById('web-mcp-note').textContent = !r.enabled ? 'Turned off on this server (REKIT_MCP=0).'
+        : r.public_url_set ? '' : 'If this address is wrong (for example behind another proxy), set REKIT_PUBLIC_URL on the server.';
+      const box = document.getElementById('web-mcp-clients');
+      const list = r.clients || [];
+      box.innerHTML = !list.length ? '<p class="muted">Nothing connected yet.</p>'
+        : `<p>Connected:</p>${list.map((c) => `<div class="row2 web-mcp-client"><span>${h(c.name)} <span class="muted">· ${h(c.redirect || '')} · last used ${new Date(c.last_used * 1000).toLocaleString()}</span></span><button class="secondary" data-mcp-revoke="${h(c.id)}">Disconnect</button></div>`).join('')}`;
+      box.querySelectorAll('[data-mcp-revoke]').forEach((b) => { b.onclick = async () => { await call('mcp_revoke', { id: b.dataset.mcpRevoke }).catch(() => {}); fill(); }; });
+    };
+    document.getElementById('web-mcp-copy').onclick = () => {
+      const i = document.getElementById('web-mcp-url');
+      i.select();
+      navigator.clipboard?.writeText(i.value).then(() => toast('Connector address copied.')).catch(() => document.execCommand('copy'));
+    };
+    new MutationObserver(() => { if (!settings.hidden) fill(); }).observe(settings, { attributes: true, attributeFilter: ['hidden'] });
+  }
+
   // ---------------------------------------------------------- the page, for a server
   document.addEventListener('DOMContentLoaded', () => {
     document.body.classList.add('web');
@@ -365,7 +398,7 @@
       if (f) f.hidden = true;
     }
     const keyNote = Array.from(document.querySelectorAll('#settings p.muted.small')).find((p) => p.textContent.includes('Credential Manager'));
-    if (keyNote) keyNote.textContent = "Explain sends the function's decompiled code, disassembly and the names of its callers and callees to Anthropic, only when you click it. Clean up and Make it build send the source folder you pick, and run on the server. Your key is kept on your server, readable only by rekit, and is never sent back to the browser. Get a key at console.anthropic.com.";
+    if (keyNote) keyNote.textContent = "Explain sends the function's decompiled code, disassembly and the names of its callers and callees to the first agent that answers, only when you click it. Clean up and Make it build send the source folder you pick, and run on the server. Keys are kept on your server, readable only by rekit, and are never sent back to the browser. A local model (Ollama, LM Studio) must be reachable from the server: from Docker, use http://host.docker.internal:11434/v1. Get an Anthropic key at console.anthropic.com.";
     const rename = (id, text) => { const b = document.getElementById(id); if (b) b.textContent = text; };
     const foot = document.querySelector('.drops-foot');
     if (foot) foot.textContent = 'Files go only to your own rekit server.';
@@ -386,6 +419,7 @@
       bar.appendChild(b);
     }
     wireUpdates();
+    wireConnector();
     // Toasts say "Open folder"; here that downloads it.
     new MutationObserver(() => {
       document.querySelectorAll('#toast .act').forEach((b) => { if (b.textContent === 'Open folder') b.textContent = 'Download .zip'; });

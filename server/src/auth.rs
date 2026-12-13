@@ -152,7 +152,7 @@ impl FromRequestParts<Shared> for SignedIn {
     }
 }
 
-fn visitor(app: &App, headers: &HeaderMap, peer: SocketAddr) -> String {
+pub fn visitor(app: &App, headers: &HeaderMap, peer: SocketAddr) -> String {
     if app.cfg.trust_proxy {
         // The proxy appends the address it saw, so the last entry is the one to trust.
         if let Some(last) = headers
@@ -189,40 +189,13 @@ pub async fn login(
     if headers.get("x-rekit").map(|v| v.as_bytes()) != Some(b"1") {
         return ApiError(StatusCode::FORBIDDEN, "missing X-Rekit header".into()).into_response();
     }
-    let Some(password) = app.cfg.password.as_deref() else {
+    if app.cfg.password.is_none() {
         return Json(json!({ "ok": true })).into_response();
-    };
+    }
     let who = visitor(&app, &headers, peer);
-    let now = Instant::now();
-    {
-        let mut fails = app.sessions.fails.lock().unwrap();
-        fails.retain(|_, (_, t)| now.duration_since(*t) < LOCKOUT || *t > now);
-        if let Some(&(n, until)) = fails.get(&who) {
-            if n >= MAX_FAILS && until > now {
-                let mins = (until - now).as_secs() / 60 + 1;
-                return ApiError(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    format!("Too many wrong passwords. Try again in {mins} minute{}.", if mins == 1 { "" } else { "s" }),
-                )
-                .into_response();
-            }
-        }
+    if let Err(e) = check_password(&app, &who, &body.password).await {
+        return e.into_response();
     }
-    if !same(body.password.as_bytes(), password.as_bytes()) {
-        {
-            let mut fails = app.sessions.fails.lock().unwrap();
-            let e = fails.entry(who.clone()).or_insert((0, now));
-            e.0 += 1;
-            if e.0 >= MAX_FAILS {
-                e.1 = now + LOCKOUT;
-                eprintln!("sign-in: {who} locked out for 15 minutes after {MAX_FAILS} wrong passwords");
-            }
-        }
-        // Slow down guessing.
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        return ApiError(StatusCode::UNAUTHORIZED, "Wrong password.".into()).into_response();
-    }
-    app.sessions.fails.lock().unwrap().remove(&who);
     let token = random_hex(32);
     {
         let mut live = app.sessions.live.lock().unwrap();
@@ -244,6 +217,43 @@ pub async fn logout(State(app): State<Shared>, headers: HeaderMap) -> Response {
         app.sessions.save();
     }
     ([(header::SET_COOKIE, set_cookie(&app, "", 0))], Json(json!({ "ok": true }))).into_response()
+}
+
+/// Check the password for `who` (a visitor address), with the lockout after
+/// repeated wrong guesses. Used by the sign-in page and the connector's approval page.
+pub async fn check_password(app: &App, who: &str, given: &str) -> Result<(), ApiError> {
+    let Some(password) = app.cfg.password.as_deref() else { return Ok(()) };
+    let who = who.to_string();
+    let now = Instant::now();
+    {
+        let mut fails = app.sessions.fails.lock().unwrap();
+        fails.retain(|_, (_, t)| now.duration_since(*t) < LOCKOUT || *t > now);
+        if let Some(&(n, until)) = fails.get(&who) {
+            if n >= MAX_FAILS && until > now {
+                let mins = (until - now).as_secs() / 60 + 1;
+                return Err(ApiError(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!("Too many wrong passwords. Try again in {mins} minute{}.", if mins == 1 { "" } else { "s" }),
+                ));
+            }
+        }
+    }
+    if !same(given.as_bytes(), password.as_bytes()) {
+        {
+            let mut fails = app.sessions.fails.lock().unwrap();
+            let e = fails.entry(who.clone()).or_insert((0, now));
+            e.0 += 1;
+            if e.0 >= MAX_FAILS {
+                e.1 = now + LOCKOUT;
+                eprintln!("sign-in: {who} locked out for 15 minutes after {MAX_FAILS} wrong passwords");
+            }
+        }
+        // Slow down guessing.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "Wrong password.".into()));
+    }
+    app.sessions.fails.lock().unwrap().remove(&who);
+    Ok(())
 }
 
 #[cfg(test)]

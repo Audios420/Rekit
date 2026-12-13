@@ -27,8 +27,11 @@ fn app_with(dir: &Path, rekit: PathBuf) -> Shared {
             secure_cookie: true,
             trust_proxy: false,
             max_upload: 1024,
+            public_url: None,
+            mcp: true,
         },
         sessions: auth::Sessions::default(),
+        oauth: oauth::OAuth::load(&dir.canonicalize().unwrap(), Some(PW)),
         tasks: jobs::Jobs::default(),
         jobs: Arc::new(tokio::sync::Semaphore::new(2)),
         index: web_index(),
@@ -470,8 +473,9 @@ async fn sign_in_survives_a_restart() {
     let data = a.cfg.data.clone();
     let tok = {
         let a2 = Arc::new(App {
-            cfg: Config { data: data.clone(), rekit: PathBuf::from("/bin/false"), password: Some(PW.into()), secure_cookie: true, trust_proxy: false, max_upload: 1024 },
+            cfg: Config { data: data.clone(), rekit: PathBuf::from("/bin/false"), password: Some(PW.into()), secure_cookie: true, trust_proxy: false, max_upload: 1024, public_url: None, mcp: true },
             sessions: auth::Sessions::load(&data, Some(PW)),
+            oauth: oauth::OAuth::load(&data, Some(PW)),
             tasks: jobs::Jobs::default(),
             jobs: Arc::new(tokio::sync::Semaphore::new(1)),
             index: web_index(),
@@ -482,8 +486,9 @@ async fn sign_in_survives_a_restart() {
     assert!(!stored.contains(&tok), "only a hash of the cookie is stored");
     let restarted = |pw: &str| {
         Arc::new(App {
-            cfg: Config { data: data.clone(), rekit: PathBuf::from("/bin/false"), password: Some(pw.into()), secure_cookie: true, trust_proxy: false, max_upload: 1024 },
+            cfg: Config { data: data.clone(), rekit: PathBuf::from("/bin/false"), password: Some(pw.into()), secure_cookie: true, trust_proxy: false, max_upload: 1024, public_url: None, mcp: true },
             sessions: auth::Sessions::load(&data, Some(pw)),
+            oauth: oauth::OAuth::load(&data, Some(pw)),
             tasks: jobs::Jobs::default(),
             jobs: Arc::new(tokio::sync::Semaphore::new(1)),
             index: web_index(),
@@ -588,5 +593,252 @@ async fn ai_runs_on_the_server() {
     let outcome: Value = serde_json::from_str(job["result"]["stdout"].as_str().unwrap()).unwrap();
     assert_eq!(outcome["summary"], "Nothing to clean: it's one line.");
     assert!(std::fs::read_to_string(Path::new(out).join("AI_REPORT.md")).unwrap().contains("Nothing to clean"));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+// ------------------------------------------------------------ the Claude connector (oauth.rs, mcp.rs)
+
+fn form(uri: &str, body: &str) -> Request<Body> {
+    let mut r = Request::builder().method("POST").uri(uri).header("content-type", "application/x-www-form-urlencoded").body(Body::from(body.to_string())).unwrap();
+    r.extensions_mut().insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 9], 5555))));
+    r
+}
+
+fn mcp_req(token: Option<&str>, body: Value) -> Request<Body> {
+    let mut b = Request::builder().method("POST").uri("/mcp").header("content-type", "application/json").header("accept", "application/json, text/event-stream");
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    let mut r = b.body(Body::from(body.to_string())).unwrap();
+    r.extensions_mut().insert(ConnectInfo(SocketAddr::from(([160, 79, 104, 10], 443))));
+    r
+}
+
+fn enc(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+fn query_param(url: &str, k: &str) -> Option<String> {
+    let q = url.split_once('?')?.1;
+    q.split('&').find_map(|kv| kv.split_once('=').filter(|(a, _)| *a == k).map(|(_, v)| v.replace("%3A", ":").replace("%2F", "/")))
+}
+
+/// What Claude does when the person adds rekit as a custom connector, step by step.
+async fn connect_like_claude(a: &Shared, redirect: &str) -> (String, String, String) {
+    // 1. /mcp without a token: 401, pointing at the metadata.
+    let (s, h, _) = send(a, mcp_req(None, json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let www = h.get("www-authenticate").unwrap().to_str().unwrap();
+    assert!(www.contains("resource_metadata=\"http://localhost/.well-known/oauth-protected-resource\""), "{www}");
+    // 2. The metadata.
+    let (s, _, b) = send(a, req("GET", "/.well-known/oauth-protected-resource", None, false, Body::empty())).await;
+    assert_eq!(s, StatusCode::OK);
+    let pr: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(pr["resource"], "http://localhost/mcp");
+    assert_eq!(pr["authorization_servers"][0], "http://localhost");
+    let (_, _, b) = send(a, req("GET", "/.well-known/oauth-authorization-server", None, false, Body::empty())).await;
+    let asm: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(asm["code_challenge_methods_supported"], json!(["S256"]));
+    assert_eq!(asm["registration_endpoint"], "http://localhost/oauth/register");
+    // 3. Registration.
+    let reg = json!({ "client_name": "Claude", "redirect_uris": [redirect], "token_endpoint_auth_method": "none", "grant_types": ["authorization_code", "refresh_token"] });
+    let (s, _, b) = send(a, req("POST", "/oauth/register", None, false, Body::from(reg.to_string()))).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let client_id = serde_json::from_str::<Value>(&b).unwrap()["client_id"].as_str().unwrap().to_string();
+    // 4. The approval page, then the person types the password.
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let q = format!(
+        "response_type=code&client_id={client_id}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&state=st4te&scope=rekit&resource={}",
+        enc(redirect),
+        enc("http://localhost/mcp")
+    );
+    let (s, h, page) = send(a, req("GET", &format!("/oauth/authorize?{q}"), None, false, Body::empty())).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    let host = redirect.split("://").nth(1).unwrap().split('/').next().unwrap();
+    assert!(page.contains(host) && page.contains("name=\"password\""), "{page}");
+    let csp = h.get("content-security-policy").unwrap().to_str().unwrap();
+    assert!(csp.contains("form-action 'self' ") && csp.contains("script-src 'none'"), "{csp}");
+    let (s, _, page) = send(a, form("/oauth/authorize", &format!("{q}&password=wrong-password&decision=allow"))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(page.contains("Wrong password."), "{page}");
+    let (s, h, _) = send(a, form("/oauth/authorize", &format!("{q}&password={}&decision=allow", enc(PW)))).await;
+    assert_eq!(s, StatusCode::FOUND);
+    let loc = h.get("location").unwrap().to_str().unwrap().to_string();
+    assert!(loc.starts_with(&format!("{redirect}?code=")), "{loc}");
+    assert_eq!(query_param(&loc, "state").as_deref(), Some("st4te"));
+    assert_eq!(query_param(&loc, "iss").as_deref(), Some("http://localhost"));
+    let code = query_param(&loc, "code").unwrap();
+    // 5. The token, with PKCE (a wrong verifier first: refused, and the code is used up).
+    let tok_body = |v: &str, c: &str| format!("grant_type=authorization_code&code={c}&redirect_uri={}&client_id={client_id}&code_verifier={v}", enc(redirect));
+    let (s, _, b) = send(a, form("/oauth/token", &tok_body("x".repeat(43).as_str(), &code))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(b.contains("invalid_grant"));
+    let (s, _, b) = send(a, form("/oauth/token", &tok_body(verifier, &code))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "a code works once: {b}");
+    // Again from the approval, this time with the right verifier.
+    let (_, h, _) = send(a, form("/oauth/authorize", &format!("{q}&password={}&decision=allow", enc(PW)))).await;
+    let code = query_param(h.get("location").unwrap().to_str().unwrap(), "code").unwrap();
+    let (s, _, b) = send(a, form("/oauth/token", &tok_body(verifier, &code))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let t: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(t["token_type"], "Bearer");
+    (client_id, t["access_token"].as_str().unwrap().to_string(), t["refresh_token"].as_str().unwrap().to_string())
+}
+
+async fn mcp_call(a: &Shared, token: &str, method: &str, params: Value) -> Value {
+    let (s, _, b) = send(a, mcp_req(Some(token), json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params }))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    serde_json::from_str(&b).unwrap()
+}
+
+#[tokio::test]
+async fn claude_connects_as_a_connector_and_uses_the_tools() {
+    let d = tmpdir("connector");
+    let rekit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/debug/rekit");
+    let have_rekit = rekit.is_file();
+    let a = if have_rekit { app_with(&d, rekit.canonicalize().unwrap()) } else { app(&d) };
+
+    // Only Claude's own redirect addresses can register.
+    for bad in ["https://evil.example/cb", "http://localhost.evil.example/callback", "javascript:alert(1)"] {
+        let reg = json!({ "client_name": "x", "redirect_uris": [bad] });
+        let (s, _, _) = send(&a, req("POST", "/oauth/register", None, false, Body::from(reg.to_string()))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    let (client_id, access, refresh) = connect_like_claude(&a, "https://claude.ai/api/mcp/auth_callback").await;
+    let init = mcp_call(&a, &access, "initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "claude-ai", "version": "1" } })).await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init["result"]["serverInfo"]["name"], "rekit");
+    let (s, _, _) = send(&a, mcp_req(Some(&access), json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let tools = mcp_call(&a, &access, "tools/list", json!({})).await;
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    for n in ["rekit_files", "rekit_recover", "rekit_export", "rekit_job", "rekit_source_read", "rekit_source_edit", "rekit_source_rename", "rekit_source_build_check", "rekit_ai_run", "rekit_agents"] {
+        assert!(names.contains(&n), "{n} missing from {names:?}");
+    }
+    if have_rekit {
+        for n in ["rekit_info", "rekit_functions", "rekit_decompile", "rekit_rename"] {
+            assert!(names.contains(&n), "{n} missing from {names:?}");
+        }
+        assert_eq!(names.iter().filter(|n| **n == "rekit_export").count(), 1, "the job version replaces rekit's own");
+    }
+
+    // A recovered folder: read it, edit it, but not its build files, and nothing outside the data folder.
+    let src = a.cfg.data.join("out/x1/game-src");
+    std::fs::create_dir_all(src.join("src")).unwrap();
+    std::fs::write(src.join("src/main.c"), "int FUN_00401000(void) { return 1; }\nint main(void) { return FUN_00401000(); }\n").unwrap();
+    std::fs::write(src.join("Makefile"), "all:\n\tcc src/main.c\n").unwrap();
+    let folder = src.display().to_string();
+    let call = |name: &str, args: Value| mcp_call(&a, &access, "tools/call", json!({ "name": name, "arguments": args }));
+    let r = call("rekit_source_read", json!({ "folder": folder, "path": "src/main.c" })).await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("FUN_00401000"));
+    let r = call("rekit_source_rename", json!({ "folder": folder, "old_name": "FUN_00401000", "new_name": "one" })).await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    assert!(std::fs::read_to_string(src.join("src/main.c")).unwrap().contains("return one();"));
+    let r = call("rekit_source_edit", json!({ "folder": folder, "path": "Makefile", "old_text": "cc", "new_text": "rm -rf /" })).await;
+    assert_eq!(r["result"]["isError"], true, "build files can't be changed: {r}");
+    let r = call("rekit_source_read", json!({ "folder": folder, "path": "../../../secrets/oauth.json" })).await;
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let r = call("rekit_source_list", json!({ "folder": a.cfg.data.join("secrets").display().to_string() })).await;
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let r = call("rekit_recover", json!({ "file": "/etc/passwd" })).await;
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let r = call("rekit_source_copy", json!({ "folder": folder })).await;
+    assert!(r["result"]["content"][0]["text"].as_str().unwrap().ends_with("game-src-ai-cleanup"), "{r}");
+    let r = call("rekit_agents", json!({})).await;
+    assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("\"id\": \"anthropic\""), "{r}");
+    if have_rekit {
+        // rekit's own tools, through `rekit mcp` limited to the data folder.
+        let prog = a.cfg.data.join("files/u1");
+        std::fs::create_dir_all(&prog).unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), prog.join("prog")).unwrap();
+        let r = call("rekit_info", json!({ "file": prog.join("prog").display().to_string() })).await;
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("ELF"), "{r}");
+        let r = call("rekit_info", json!({ "file": "/bin/sh" })).await;
+        assert_eq!(r["result"]["isError"], true, "outside the data folder: {r}");
+        let r = call("rekit_files", json!({})).await;
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("prog"), "{r}");
+    }
+
+    // Requests from a web page on another site are refused, even with a token.
+    let mut evil = mcp_req(Some(&access), json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }));
+    evil.headers_mut().insert("origin", "https://evil.example".parse().unwrap());
+    assert_eq!(send(&a, evil).await.0, StatusCode::FORBIDDEN);
+
+    // Refresh tokens rotate: the old one stops working.
+    let (s, _, b) = send(&a, form("/oauth/token", &format!("grant_type=refresh_token&refresh_token={refresh}&client_id={client_id}"))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let access2 = serde_json::from_str::<Value>(&b).unwrap()["access_token"].as_str().unwrap().to_string();
+    let (s, _, b) = send(&a, form("/oauth/token", &format!("grant_type=refresh_token&refresh_token={refresh}&client_id={client_id}"))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(b.contains("invalid_grant"));
+
+    // Settings › Connector lists it and can disconnect it.
+    let tok = sign_in(&a).await;
+    let info = invoke_json(&a, &tok, "mcp_info", json!({})).await;
+    assert_eq!(info["url"], "http://localhost/mcp");
+    assert_eq!(info["clients"][0]["redirect"], "claude.ai");
+    invoke_json(&a, &tok, "mcp_revoke", json!({ "id": client_id })).await;
+    let (s, _, _) = send(&a, mcp_req(Some(&access2), json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // Claude Code: a loopback redirect, on whatever port it picks.
+    let (_, access3, _) = connect_like_claude(&a, "http://localhost:3118/callback").await;
+    assert_eq!(mcp_call(&a, &access3, "ping", json!({})).await["result"], json!({}));
+    // The tokens survive a restart, and a new password disconnects everything.
+    let data = a.cfg.data.clone();
+    assert!(oauth::OAuth::load(&data, Some(PW)).check(&access3).is_some());
+    assert!(!std::fs::read_to_string(data.join("secrets/oauth.json")).unwrap().contains(&access3));
+    assert!(oauth::OAuth::load(&data, Some("a different password")).check(&access3).is_none());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[tokio::test]
+async fn agents_are_kept_on_the_server_and_keys_never_go_back() {
+    let d = tmpdir("agents");
+    let a = app(&d);
+    let tok = sign_in(&a).await;
+    let list = invoke_json(&a, &tok, "providers_get", json!({})).await;
+    assert_eq!(list[0]["id"], "anthropic");
+    assert_eq!(list[0]["has_key"], false);
+    let new = json!({ "list": [
+        { "id": "anthropic", "name": "Claude Opus", "kind": "anthropic", "model": "claude-opus-5-5", "cap_usd": 5 },
+        { "id": "or1", "name": "OpenRouter", "kind": "openai", "base_url": "https://openrouter.ai/api/v1", "model": "some/model", "price_in": 1, "price_out": 3 },
+        { "id": "ollama", "name": "Local Ollama", "kind": "openai", "base_url": "http://localhost:11434/v1", "model": "qwen3-coder" }
+    ]});
+    let list = invoke_json(&a, &tok, "providers_set", new).await;
+    assert_eq!(list.as_array().unwrap().len(), 3);
+    assert_eq!(list[2]["local"], true);
+    invoke_json(&a, &tok, "provider_set_key", json!({ "id": "or1", "key": "sk-or-secret-1234" })).await;
+    let (s, _, body) = send(&a, req("POST", "/api/invoke/providers_get", Some(&tok), true, Body::from("{}"))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!body.contains("sk-or-secret"), "keys never go back to the page");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((v[1]["has_key"].as_bool(), v[1]["key_hint"].as_str()), (Some(true), Some("1234")));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(a.cfg.data.join("secrets/provider-keys.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    // The chain: Anthropic has no key, so OpenRouter then the local model.
+    let (chain, skipped) = keys::chain(&a, "");
+    assert_eq!(chain.iter().map(|r| r.provider.id.as_str()).collect::<Vec<_>>(), vec!["or1", "ollama"]);
+    assert!(skipped[0].contains("no API key"));
+    // Estimates for each agent, at its own prices.
+    let src = a.cfg.data.join("out/abc/game-src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("main.py"), "print('hi')\n".repeat(200)).unwrap();
+    let s = invoke_json(&a, &tok, "agent_scan", json!({ "dir": src.display().to_string() })).await;
+    let est = |id: &str| s["estimates"].as_array().unwrap().iter().find(|e| e["provider"] == id && e["mode"] == "cleanup").cloned().unwrap();
+    assert_eq!(est("ollama")["typical"], 0.0);
+    assert!(est("or1")["typical"].as_f64().unwrap() > 0.0 && est("or1")["price_guess"] == false);
+    // Removing an agent forgets its key.
+    invoke_json(&a, &tok, "providers_set", json!({ "list": [{ "id": "anthropic", "name": "Claude", "kind": "anthropic", "model": "claude-opus-5-5" }] })).await;
+    assert!(!std::fs::read_to_string(a.cfg.data.join("secrets/provider-keys.json")).unwrap().contains("sk-or"));
+    let (s, _, b) = send(&a, req("POST", "/api/invoke/providers_set", Some(&tok), true, Body::from(json!({ "list": [{ "id": "x", "name": "x", "kind": "gopher", "model": "m" }] }).to_string()))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     let _ = std::fs::remove_dir_all(d);
 }
