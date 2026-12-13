@@ -16,6 +16,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 getrandom = "0.3"
+# O_NOFOLLOW for writing reports (already in the lock file through tokio).
+libc = "0.2"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 # Explain: HTTPS to the Anthropic API (the request itself is shared with the window: desktop/src/ai_core.rs).

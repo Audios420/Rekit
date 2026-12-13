@@ -234,6 +234,15 @@ fn report_only_in_runs() {
     assert!(files::write_report(&a, "/tmp/summary.md", "x").is_err());
     assert!(files::write_report(&a, &format!("{dir}/../../files/summary.md"), "x").is_err());
     assert!(files::new_run_dir(&a, "../x").is_err());
+    // A link named .md in the runs folder, to a file that doesn't exist yet
+    // outside it: the write must not follow it.
+    #[cfg(unix)]
+    {
+        let outside = d.join("outside.md");
+        std::os::unix::fs::symlink(&outside, format!("{dir}/link.md")).unwrap();
+        assert!(files::write_report(&a, &format!("{dir}/link.md"), "x").is_err());
+        assert!(!outside.exists());
+    }
     let _ = std::fs::remove_dir_all(d);
 }
 
