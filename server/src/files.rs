@@ -149,7 +149,22 @@ pub fn write_report(app: &App, path: &str, text: &str) -> Result<(), String> {
     if !inside(&root, p) || p.extension().and_then(|e| e.to_str()) != Some("md") || !p.parent().is_some_and(Path::is_dir) {
         return Err("reports go in the runs folder, as .md".into());
     }
-    std::fs::write(p, text).map_err(|e| e.to_string())
+    // inside() resolves links that point somewhere that exists; a link to a
+    // missing file would still be followed by the write and create it outside.
+    if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("reports go in the runs folder, as .md".into());
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        // And never follow a link put there between the check and the open.
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    use std::io::Write;
+    let mut f = opts.open(p).map_err(|e| e.to_string())?;
+    f.write_all(text.as_bytes()).map_err(|e| e.to_string())
 }
 
 #[derive(Deserialize)]

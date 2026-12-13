@@ -884,6 +884,27 @@ pub fn find_tool(
     None
 }
 
+/// A private temp folder (random name, 0700 on Unix) removed when dropped,
+/// whichever way the function using it returns.
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    pub fn new(prefix: &str) -> Result<TempDir, String> {
+        crate::proc::private_temp_dir(prefix)
+            .map(TempDir)
+            .map_err(|e| format!("temp folder: {e}"))
+    }
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub struct Ran {
     pub ok: bool,
     pub stdout: Vec<u8>,
@@ -892,10 +913,9 @@ pub struct Ran {
 
 /// Run a helper with a deadline; stdout and stderr go to temp files (no pipe deadlocks).
 pub fn run(cmd: &mut Command, timeout: Duration, max_out: usize) -> Result<Ran, String> {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let base = std::env::temp_dir().join(format!("rekit-recover-{}-{n}", std::process::id()));
-    let (op, ep) = (base.with_extension("out"), base.with_extension("err"));
+    // A private folder for the output files, removed on every return path.
+    let tmp = TempDir::new("rekit-recover")?;
+    let (op, ep) = (tmp.path().join("out"), tmp.path().join("err"));
     let of = fs::File::create(&op).map_err(|e| e.to_string())?;
     let ef = fs::File::create(&ep).map_err(|e| e.to_string())?;
     let mut child = cmd
@@ -925,8 +945,7 @@ pub fn run(cmd: &mut Command, timeout: Duration, max_out: usize) -> Result<Ran, 
     };
     let stdout = read_capped(&op);
     let mut stderr = String::from_utf8_lossy(&read_capped(&ep)).into_owned();
-    let _ = fs::remove_file(&op);
-    let _ = fs::remove_file(&ep);
+    drop(tmp);
     if status.is_none() {
         stderr.push_str(&format!("\ntimed out after {}s", timeout.as_secs()));
     }
@@ -1014,6 +1033,39 @@ mod tests {
         assert_eq!(safe_rel("a/b. "), Some(PathBuf::from("a/b")));
         assert_eq!(safe_rel(""), None);
         assert_eq!(safe_rel("x\u{0}y"), None);
+    }
+
+    #[test]
+    fn helper_runs_leave_no_temp_files() {
+        let mine = || -> Vec<String> {
+            fs::read_dir(std::env::temp_dir())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("rekit-recover-"))
+                .collect()
+        };
+        let before = mine();
+        // A program that can't start (an early return), and one that runs.
+        assert!(run(
+            &mut Command::new("/nonexistent/tool"),
+            Duration::from_secs(5),
+            100
+        )
+        .is_err());
+        #[cfg(unix)]
+        {
+            let r = run(
+                Command::new("sh").args(["-c", "echo hi; echo err >&2"]),
+                Duration::from_secs(5),
+                100,
+            )
+            .unwrap();
+            assert!(r.ok && r.stdout == b"hi\n" && r.stderr.contains("err"));
+        }
+        let leaked: Vec<String> = mine().into_iter().filter(|n| !before.contains(n)).collect();
+        assert!(leaked.is_empty(), "{leaked:?}");
     }
 
     #[test]

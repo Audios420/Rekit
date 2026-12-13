@@ -659,31 +659,23 @@ fn decompile_one(
     let mut outdir = None;
     if tool == "decompyle3" || tool == "uncompyle6" {
         // Written to a folder: some releases print their parser trace on stdout.
-        let d = std::env::temp_dir().join(format!(
-            "rekit-pyc-{}-{}",
-            std::process::id(),
-            pyc.file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-        cmd.arg("-o").arg(&d);
+        let d = super::TempDir::new("rekit-pyc")?;
+        cmd.arg("-o").arg(d.path());
         outdir = Some(d);
     }
     cmd.arg(pyc);
     let ran = super::run(&mut cmd, timeout, 64 << 20);
     let mut ran = ran?;
     if let Some(d) = &outdir {
-        let file = std::fs::read_dir(d)
+        let file = std::fs::read_dir(d.path())
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| e.path())
             .find(|p| p.extension().is_some_and(|e| e == "py" || e == "py_failed"));
         ran.stdout = file.and_then(|f| std::fs::read(f).ok()).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(d);
     }
+    drop(outdir);
     let text = String::from_utf8_lossy(&ran.stdout).into_owned();
     let has_code = text
         .lines()
@@ -793,8 +785,8 @@ impl Verifier {
     /// Some(Ok) when `src` compiles to the same bytecode as `pyc`; Some(Err(why))
     /// when it doesn't; None when the check couldn't run.
     pub fn check(&self, pyc: &Path, src: &[u8], timeout: Duration) -> Option<Result<(), String>> {
-        let tmp = std::env::temp_dir().join(format!("rekit-verify-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).ok()?;
+        let dir = super::TempDir::new("rekit-verify").ok()?;
+        let tmp = dir.path();
         let (script, srcf) = (tmp.join("verify.py"), tmp.join("source.py"));
         std::fs::write(&script, VERIFY_PY).ok()?;
         std::fs::write(&srcf, src).ok()?;
@@ -805,10 +797,9 @@ impl Verifier {
             .arg(&script)
             .arg(pyc)
             .arg(&srcf)
-            .current_dir(&tmp);
+            .current_dir(tmp);
         let r = super::run(&mut cmd, timeout, 10_000).ok()?;
         let out = String::from_utf8_lossy(&r.stdout).trim().to_string();
-        let _ = std::fs::remove_dir_all(&tmp);
         if !r.ok || out.is_empty() {
             return None;
         }
