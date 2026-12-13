@@ -20,7 +20,7 @@
 //! ai_core.rs. The agent loop is the Messages API with client tools, written
 //! here by hand (there is no official Rust SDK); the request follows Explain's.
 
-use crate::ai_core::{api_url, API_VERSION, DEFAULT_MODEL, FALLBACK_BETA};
+use crate::providers::Ready;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -151,15 +151,47 @@ pub struct Usage {
     pub cache_read_tokens: u64,
     pub cost_usd: f64,
     pub cap_usd: f64,
+    /// The agent working now (Settings › AI › Agents), by name.
+    #[serde(default)]
+    pub active: String,
+    /// Spend by agent, in the order they're tried.
+    #[serde(default)]
+    pub by_provider: Vec<ProviderSpend>,
+}
+
+/// One agent's share of a run, and its own cap.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct ProviderSpend {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub requests: u64,
+    pub tokens: u64,
+    pub cost_usd: f64,
+    /// 0: no cap of its own.
+    pub cap_usd: f64,
+    /// False when rekit doesn't know its price (its spend shows as $0).
+    pub price_known: bool,
+    /// "waiting", "working", "done" (handed off), "skipped"
+    pub state: String,
+    #[serde(default)]
+    pub note: String,
 }
 
 impl Usage {
     /// Add one reply's `usage` block, priced for the model that answered.
     pub fn add(&mut self, model: &str, u: &Value) {
         let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let (p, _) = price(model, n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens"));
+        self.add_priced(model, u, p);
+    }
+
+    /// Add one reply's `usage` block at the given prices. Gives what it cost.
+    pub fn add_priced(&mut self, model: &str, u: &Value, p: Price) -> f64 {
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
         let (input, output, cw, cr) =
             (n("input_tokens"), n("output_tokens"), n("cache_creation_input_tokens"), n("cache_read_input_tokens"));
-        let (p, _) = price(model, input + cw + cr);
+        let before = self.cost_usd;
         self.requests += 1;
         self.input_tokens += input;
         self.output_tokens += output;
@@ -169,6 +201,7 @@ impl Usage {
         if !model.is_empty() {
             self.model = model.to_string();
         }
+        self.cost_usd - before
     }
     pub fn tokens(&self) -> u64 {
         self.input_tokens + self.output_tokens + self.cache_write_tokens + self.cache_read_tokens
@@ -209,6 +242,9 @@ pub struct Estimate {
     pub turns: u64,
     /// True when the price is a guess (a model rekit doesn't know).
     pub price_guess: bool,
+    /// The agent (Settings › AI › Agents) this estimate is for, if any.
+    #[serde(default)]
+    pub provider: String,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -336,6 +372,22 @@ pub fn scan(dir: &Path, effort: &str) -> Result<Scan, String> {
 /// number of files. The range is half to twice the middle; real runs vary
 /// with how messy the code is and how many build errors there are.
 pub fn cost_estimate(s: &Scan, mode: &str, model: &str, effort: &str) -> Estimate {
+    cost_estimate_with(s, mode, model, effort, &|t| price(model, t))
+}
+
+/// Estimates for each enabled agent, at its own prices, added to the scan.
+pub fn add_provider_estimates(s: &mut Scan, list: &[crate::providers::Provider], effort: &str) {
+    for p in list.iter().filter(|p| p.enabled) {
+        for mode in ["cleanup", "build"] {
+            let mut e = cost_estimate_with(s, mode, &p.model, effort, &|t| crate::providers::price_of(p, &p.model, t));
+            e.provider = p.id.clone();
+            e.label = p.name.clone();
+            s.estimates.push(e);
+        }
+    }
+}
+
+fn cost_estimate_with(s: &Scan, mode: &str, model: &str, effort: &str, price_for: &dyn Fn(u64) -> (Price, bool)) -> Estimate {
     let src = s.source_tokens as f64;
     let files = s.source_files as f64;
     let think = match effort {
@@ -355,7 +407,7 @@ pub fn cost_estimate(s: &Scan, mode: &str, model: &str, effort: &str) -> Estimat
     let cache_write = base + read + output;
     let cache_read = turns * (base + (read + output) / 2.0);
     let uncached = turns * 300.0;
-    let (p, known) = price(model, (base + read + output) as u64);
+    let (p, known) = price_for((base + read + output) as u64);
     let typical = (cache_write * p.cache_write + cache_read * p.cache_read + output * p.output + uncached * p.input) / 1e6;
     Estimate {
         model: model.to_string(),
@@ -368,6 +420,7 @@ pub fn cost_estimate(s: &Scan, mode: &str, model: &str, effort: &str) -> Estimat
         read_tokens: read as u64,
         turns: turns as u64,
         price_guess: !known,
+        provider: String::new(),
     }
 }
 
@@ -1184,20 +1237,28 @@ fn run_tool(root: &Path, name: &str, input: &Value, builder: Option<&Builder>, c
 
 // ------------------------------------------------------------ the run
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, Default)]
 pub struct AgentOptions {
     /// "cleanup" or "build"
     pub mode: String,
+    /// Older pages send a model; the agents' own models are used now.
     #[serde(default)]
+    #[allow(dead_code)]
     pub model: String,
     #[serde(default)]
     pub effort: String,
-    /// Dollars. 0 or missing: DEFAULT_CAP_USD.
+    /// Dollars, for the whole run (all agents together). 0 or missing: DEFAULT_CAP_USD.
     #[serde(default)]
     pub cap_usd: f64,
     /// Anything the person wants Claude to know or focus on.
     #[serde(default)]
     pub focus: String,
+    /// The agent to start with (its id); the others follow in their order.
+    #[serde(default)]
+    pub start: String,
+    /// Carry on in a folder an earlier run left a handoff in, instead of making a new copy.
+    #[serde(default)]
+    pub resume: bool,
 }
 
 /// What a run tells whoever started it, as it goes.
@@ -1210,7 +1271,7 @@ pub enum Event {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Outcome {
-    /// done, cap, cancelled, turns, refusal, error
+    /// done, cap, cancelled, turns, refusal, error, exhausted (every agent ran out)
     pub stopped: String,
     pub summary: String,
     /// The copy Claude worked on, and its AI_REPORT.md.
@@ -1222,6 +1283,12 @@ pub struct Outcome {
     pub files_changed: usize,
     pub renames: usize,
     pub error: Option<String>,
+    /// "A → B: why", for each time one agent handed the work to the next.
+    #[serde(default)]
+    pub handoffs: Vec<String>,
+    /// A handoff is saved in `dir`: Resume carries on from it.
+    #[serde(default)]
+    pub can_resume: bool,
 }
 
 pub struct Control<'a> {
@@ -1259,20 +1326,6 @@ pub fn request_body(mode: &str, model: &str, effort: &str, can_build: bool, mess
     body
 }
 
-fn api_error(status: u16, body: &str) -> String {
-    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    let msg = v["error"]["message"].as_str().unwrap_or("").to_string();
-    match status {
-        401 => "Anthropic didn't accept the API key. Check it in Settings › AI.".into(),
-        403 => format!("This key isn't allowed to do that: {msg}"),
-        404 => format!("Model not found. Check the model in Settings › AI. ({msg})"),
-        413 => "The conversation got too big for one request.".into(),
-        429 => format!("Rate limit or spend limit reached on your Anthropic account. ({msg})"),
-        529 => "Anthropic's API is busy right now. Try again in a few minutes.".into(),
-        _ => format!("The API answered HTTP {status}: {msg}"),
-    }
-}
-
 async fn sleep_or_cancel(d: Duration, ctl: &Control<'_>) -> bool {
     let t0 = Instant::now();
     while t0.elapsed() < d {
@@ -1284,49 +1337,33 @@ async fn sleep_or_cancel(d: Duration, ctl: &Control<'_>) -> bool {
     true
 }
 
-/// One request, with retries for busy/limited/temporary errors, and Stop checked while waiting.
-async fn call_api(client: &reqwest::Client, key: &str, body: &Value, ctl: &Control<'_>) -> Result<Value, String> {
+/// One request to one agent, with retries for busy/limited/temporary errors,
+/// and Stop checked while waiting. With another agent to hand off to, it
+/// gives up sooner: waiting out a long rate limit costs more time than switching.
+async fn call_agent(client: &reqwest::Client, r: &Ready, body: &Value, ctl: &Control<'_>, has_next: bool) -> Result<Value, String> {
+    let max_attempts = if has_next { 2 } else { 4 };
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let send = client
-            .post(api_url())
-            .header("x-api-key", key)
-            .header("anthropic-version", API_VERSION)
-            .header("anthropic-beta", FALLBACK_BETA)
-            .json(body)
-            .send();
+        let send = crate::providers::send(client, r, body);
         tokio::pin!(send);
-        let resp = loop {
+        let res = loop {
             tokio::select! {
-                r = &mut send => break r,
+                x = &mut send => break x,
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {
                     if (ctl.cancelled)() { return Err("stopped".into()); }
                 }
             }
         };
-        let (status, text, retry_after) = match resp {
-            Ok(r) => {
-                let ra = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-                let st = r.status().as_u16();
-                (st, r.text().await.unwrap_or_default(), ra)
-            }
-            Err(e) => {
-                if attempt >= 4 {
-                    return Err(if e.is_timeout() { "No answer from Anthropic's API after 10 minutes.".into() } else { format!("Couldn't reach Anthropic's API. ({e})") });
-                }
-                (0, String::new(), None)
-            }
+        let (status, retry_after, msg) = match res {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
         };
-        if status == 200 {
-            return serde_json::from_str(&text).map_err(|_| "the API's reply wasn't JSON".to_string());
-        }
-        let temporary = matches!(status, 0 | 408 | 429 | 500 | 502 | 503 | 504 | 529);
-        if !temporary || attempt >= 4 {
-            return Err(api_error(status, &text));
+        if !crate::providers::temporary(status) || attempt >= max_attempts || (has_next && retry_after.is_some_and(|s| s > 120)) {
+            return Err(msg);
         }
         let wait = retry_after.unwrap_or(5 * (1 << attempt)).min(120);
-        ctl.line(format!("Anthropic's API said wait ({}); trying again in {wait} s…", if status == 0 { "no connection".to_string() } else { format!("HTTP {status}") }));
+        ctl.line(format!("{} said wait ({}); trying again in {wait} s…", r.provider.name, if status == 0 { "no connection".to_string() } else { format!("HTTP {status}") }));
         if !sleep_or_cancel(Duration::from_secs(wait), ctl).await {
             return Err("stopped".into());
         }
@@ -1335,9 +1372,14 @@ async fn call_api(client: &reqwest::Client, key: &str, body: &Value, ctl: &Contr
 
 /// The most the next request could cost: the whole prompt (cached, unless the
 /// cache may have expired), the new tool results, and a full-length answer.
+#[cfg(test)]
 fn next_cost_bound(model: &str, last_prompt: u64, new_chars: usize, since_last: Duration) -> f64 {
+    next_cost_bound_with(&|t| price(model, t).0, last_prompt, new_chars, since_last)
+}
+
+fn next_cost_bound_with(price_for: &dyn Fn(u64) -> Price, last_prompt: u64, new_chars: usize, since_last: Duration) -> f64 {
     let new_tokens = new_chars as u64 / 3 + 500;
-    let (p, _) = price(model, last_prompt + new_tokens);
+    let p = price_for(last_prompt + new_tokens);
     let cached = if since_last > Duration::from_secs(270) { 0.0 } else { 1.0 };
     let prompt = last_prompt as f64 * (cached * p.cache_read + (1.0 - cached) * p.cache_write);
     (prompt + new_tokens as f64 * p.cache_write + MAX_TOKENS as f64 * p.output) / 1e6
@@ -1347,13 +1389,119 @@ fn usd(x: f64) -> String {
     format!("${x:.2}")
 }
 
-/// Run "Clean up" or "Make it build" on a copy of `src`, with `key`.
-pub async fn run(key: &str, src: &Path, opts: &AgentOptions, ctl: &Control<'_>) -> Result<Outcome, String> {
-    let mode = match opts.mode.as_str() {
-        "cleanup" | "build" => opts.mode.clone(),
-        m => return Err(format!("unknown mode '{m}'")),
+// ------------------------------------------------------------ handing off
+
+pub const HANDOFF_JSON: &str = ".rekit-handoff.json";
+pub const HANDOFF_MD: &str = "HANDOFF.md";
+
+/// Where a run stands, saved in the working copy whenever one agent stops and
+/// another (or a later Resume) has to carry on: what's done, what the folder
+/// holds now, and what's left.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Handoff {
+    pub mode: String,
+    /// The folder the copy was made from.
+    pub original: String,
+    /// The agent that stopped, and why.
+    pub from: String,
+    pub reason: String,
+    pub files: Vec<String>,
+    pub renames: Vec<(String, String, usize)>,
+    /// What the agents said along the way, oldest first (their plan and findings).
+    pub notes: Vec<String>,
+    /// The last steps taken.
+    pub recent: Vec<String>,
+    /// The latest build check: summary, then errors.
+    pub build: Option<String>,
+    pub spent_usd: f64,
+    pub focus: String,
+    pub when: u64,
+}
+
+impl Handoff {
+    /// The handoff in words, for HANDOFF.md and for the next agent.
+    pub fn markdown(&self) -> String {
+        let task = if self.mode == "build" { "Make it build" } else { "Clean up" };
+        let mut m = format!(
+            "# Handoff: {task}\n\nThe earlier agent ({}) stopped: {}.\nYou are carrying on the same task in the same folder: every change listed below is already in the files. Don't redo it; pick up where it left off.\n\n",
+            self.from, self.reason
+        );
+        m.push_str(&format!("## Done so far\n\n- Files changed: {}\n- Renames: {}\n- Spent so far: {}\n", self.files.len(), self.renames.len(), usd(self.spent_usd)));
+        if !self.renames.is_empty() {
+            m.push_str("\nRenames already made (old → new):\n");
+            for (a, b, _) in self.renames.iter().take(300) {
+                m.push_str(&format!("- {a} → {b}\n"));
+            }
+            if self.renames.len() > 300 {
+                m.push_str(&format!("- … and {} more\n", self.renames.len() - 300));
+            }
+        }
+        if !self.files.is_empty() {
+            m.push_str("\nFiles changed:\n");
+            for f in self.files.iter().take(200) {
+                m.push_str(&format!("- {f}\n"));
+            }
+        }
+        if !self.notes.is_empty() {
+            m.push_str("\n## What the earlier agent said (oldest first)\n\n");
+            for n in &self.notes {
+                m.push_str(&format!("> {}\n\n", n.replace('\n', "\n> ")));
+            }
+        }
+        if !self.recent.is_empty() {
+            m.push_str("## Its last steps\n\n");
+            for r in &self.recent {
+                m.push_str(&format!("- {r}\n"));
+            }
+        }
+        m.push_str("\n## Where things stand\n\n");
+        match &self.build {
+            Some(b) => m.push_str(&format!("Latest build check:\n```\n{}\n```\n", cut_text(b, 8_000))),
+            None => m.push_str("No build check has been run yet.\n"),
+        }
+        m.push_str("\n## What's left\n\n");
+        if self.mode == "build" {
+            m.push_str("- Run the build check, then keep fixing what still fails, as the task says.\n");
+        } else {
+            m.push_str("- Carry on naming and commenting the code that still has placeholder names (FUN_, DAT_, local_, param_...), starting where the notes above stopped.\n- Run the build check, if it's offered, before you finish.\n");
+        }
+        m.push_str("- End with the usual summary for the person, covering the whole run (the earlier agent's work too).\n");
+        m
+    }
+
+    fn save(&self, root: &Path) {
+        let _ = std::fs::write(root.join(HANDOFF_MD), self.markdown());
+        if let Ok(b) = serde_json::to_vec_pretty(self) {
+            let _ = std::fs::write(root.join(HANDOFF_JSON), b);
+        }
+    }
+
+    pub fn load(root: &Path) -> Option<Handoff> {
+        serde_json::from_slice(&std::fs::read(root.join(HANDOFF_JSON)).ok()?).ok()
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Run "Clean up" or "Make it build" on a copy of `src`, with the agents in
+/// `chain`, in order. `skipped` are agents left out (no key, ...), for the log.
+pub async fn run(chain: &[Ready], skipped: &[String], src: &Path, opts: &AgentOptions, ctl: &Control<'_>) -> Result<Outcome, String> {
+    let earlier = if opts.resume {
+        Some(Handoff::load(src).ok_or("There's no handoff in this folder to resume from. Start a new run instead.")?)
+    } else {
+        None
     };
-    let model = if opts.model.trim().is_empty() { DEFAULT_MODEL.to_string() } else { opts.model.trim().to_string() };
+    let mode = match (opts.mode.as_str(), &earlier) {
+        ("cleanup" | "build", _) => opts.mode.clone(),
+        ("", Some(h)) => h.mode.clone(),
+        (m, _) => return Err(format!("unknown mode '{m}'")),
+    };
+    if chain.is_empty() {
+        let why = if skipped.is_empty() { String::new() } else { format!(" ({})", skipped.join("; ")) };
+        return Err(format!("No AI agent is ready. Add an API key or an agent in Settings › AI.{why}"));
+    }
     let effort = effort_of(&opts.effort).to_string();
     let cap = if opts.cap_usd > 0.0 { opts.cap_usd.min(1000.0) } else { DEFAULT_CAP_USD };
     let scan = {
@@ -1368,17 +1516,28 @@ pub async fn run(key: &str, src: &Path, opts: &AgentOptions, ctl: &Control<'_>) 
             None => format!("rekit has no build check for {} projects yet, so Make it build can't run on this folder. Clean up still works.", scan.language),
         });
     }
-    let est = cost_estimate(&scan, &mode, &model, &effort);
+    let first = &chain[0].provider;
+    let est = cost_estimate_with(&scan, &mode, &first.model, &effort, &|t| crate::providers::price_of(first, &first.model, t));
     ctl.line(format!(
-        "{} with {} ({} effort). Estimate {}–{}, cap {}.",
+        "{}{} with {} ({}, {} effort). Estimate {}–{}, cap {}.",
+        if earlier.is_some() { "Resuming " } else { "" },
         if mode == "build" { "Make it build" } else { "Clean up" },
-        model_label(&model),
+        first.name,
+        model_label(&first.model),
         effort,
         usd(est.low),
         usd(est.high),
         usd(cap)
     ));
-    let copy = {
+    if chain.len() > 1 {
+        ctl.line(format!("If it runs out, rekit hands off to: {}.", chain[1..].iter().map(|r| r.provider.name.clone()).collect::<Vec<_>>().join(", then ")));
+    }
+    for s in skipped {
+        ctl.line(format!("Left out: {s}."));
+    }
+    let copy = if earlier.is_some() {
+        src.to_path_buf()
+    } else {
         let (s, m) = (src.to_path_buf(), mode.clone());
         tokio::task::spawn_blocking(move || make_copy(&s, &m)).await.map_err(|e| e.to_string())??
     };
@@ -1386,7 +1545,29 @@ pub async fn run(key: &str, src: &Path, opts: &AgentOptions, ctl: &Control<'_>) 
     let root = copy.canonicalize().map_err(|e| e.to_string())?;
     ctl.line(format!("Working on a copy: {}", copy.display()));
     let builder = scan.builder.clone().filter(|b| b.available);
-    let mut out = Outcome { dir: copy.display().to_string(), usage: Usage { cap_usd: cap, model: model.clone(), ..Default::default() }, ..Default::default() };
+    let mut out = Outcome {
+        dir: copy.display().to_string(),
+        usage: Usage {
+            cap_usd: cap,
+            model: first.model.clone(),
+            active: first.name.clone(),
+            by_provider: chain
+                .iter()
+                .enumerate()
+                .map(|(i, r)| ProviderSpend {
+                    id: r.provider.id.clone(),
+                    name: r.provider.name.clone(),
+                    model: r.provider.model.clone(),
+                    cap_usd: r.provider.cap_usd,
+                    price_known: crate::providers::price_of(&r.provider, &r.provider.model, 0).1,
+                    state: if i == 0 { "working".into() } else { "waiting".into() },
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     (ctl.event)(Event::Usage { usage: out.usage.clone() });
 
     let cancel_fn = ctl.cancelled;
@@ -1405,11 +1586,13 @@ pub async fn run(key: &str, src: &Path, opts: &AgentOptions, ctl: &Control<'_>) 
             }
         }
     };
+    let mut last_build: Option<String> = None;
     if let Some(b) = &builder {
         ctl.line(format!("Checking the build first ({})…", b.label));
         match build_now(root.clone(), b.clone()).await {
             Ok(r) => {
                 ctl.line(format!("Build before: {}", r.summary));
+                last_build = Some(format!("{}\n{}", r.summary, cut_text(&r.details, 6_000)));
                 out.build_before = Some(r);
             }
             Err(e) if e == "stopped" => {}
@@ -1418,60 +1601,145 @@ pub async fn run(key: &str, src: &Path, opts: &AgentOptions, ctl: &Control<'_>) 
     }
 
     let client = reqwest::Client::builder().timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())?;
-    let mut messages: Vec<Value> = vec![json!({
-        "role": "user",
-        "content": overview(&root, &scan, out.build_before.as_ref(), &opts.focus, cap)
-    })];
     let mut changes = Changes::default();
+    let mut notes: Vec<String> = vec![];
+    let mut recent: std::collections::VecDeque<String> = Default::default();
+    let original = earlier.as_ref().map(|h| h.original.clone()).unwrap_or_else(|| src.display().to_string());
+    let focus = if opts.focus.trim().is_empty() { earlier.as_ref().map(|h| h.focus.clone()).unwrap_or_default() } else { opts.focus.clone() };
+    if let Some(h) = &earlier {
+        changes.files.extend(h.files.iter().cloned());
+        changes.renames.extend(h.renames.iter().cloned());
+        notes = h.notes.clone();
+    }
+    let start_text = |handoff: Option<&Handoff>, build: Option<&BuildResult>| {
+        let mut t = overview(&root, &scan, build, &focus, cap);
+        if let Some(h) = handoff {
+            t.push_str("\n\n");
+            t.push_str(&h.markdown());
+        }
+        t
+    };
+    let mut messages: Vec<Value> = vec![json!({ "role": "user", "content": start_text(earlier.as_ref(), out.build_before.as_ref()) })];
     let mut last_prompt: u64 = 8_000;
     let mut pending_chars: usize = messages[0]["content"].as_str().map_or(0, str::len);
-    let mut last_call = Instant::now();
+    let mut last_call = Instant::now() - Duration::from_secs(300);
     let mut warned_half = false;
     let mut warned_wrap = false;
     let mut turns = 0;
+    let mut pi = 0usize;
     out.stopped = "done".into();
+
+    // The state to hand over, as of now.
+    let snapshot = |from: &str, reason: &str, changes: &Changes, notes: &[String], recent: &std::collections::VecDeque<String>, last_build: &Option<String>, spent: f64| Handoff {
+        mode: mode.clone(),
+        original: original.clone(),
+        from: from.to_string(),
+        reason: reason.to_string(),
+        files: changes.files.iter().cloned().collect(),
+        renames: changes.renames.clone(),
+        notes: notes.to_vec(),
+        recent: recent.iter().cloned().collect(),
+        build: last_build.clone(),
+        spent_usd: spent,
+        focus: focus.clone(),
+        when: unix_now(),
+    };
+
     loop {
         if (ctl.cancelled)() {
             out.stopped = "cancelled".into();
             break;
         }
-        let bound = next_cost_bound(&out.usage.model, last_prompt, pending_chars, last_call.elapsed());
+        let r = &chain[pi];
+        let prov = &r.provider;
+        let bound = next_cost_bound_with(&|t| crate::providers::price_of(prov, &prov.model, t).0, last_prompt, pending_chars, last_call.elapsed());
+        // Stop or hand off, before a request that could break a cap.
+        let mut hand_off: Option<String> = None;
         if out.usage.cost_usd + bound > cap {
             ctl.line(format!("Stopping: the next step could pass the {} cap ({} spent).", usd(cap), usd(out.usage.cost_usd)));
             out.stopped = "cap".into();
             break;
         }
-        if turns >= MAX_TURNS {
-            out.stopped = "turns".into();
-            break;
+        let own = out.usage.by_provider[pi].cost_usd;
+        if prov.cap_usd > 0.0 && own + bound > prov.cap_usd {
+            hand_off = Some(format!("reached its own {} cap ({} spent)", usd(prov.cap_usd), usd(own)));
         }
-        turns += 1;
-        let body = request_body(&mode, &model, &effort, can_build, &messages);
-        let resp = match call_api(&client, key, &body, ctl).await {
-            Ok(v) => v,
-            Err(e) if e == "stopped" => {
-                out.stopped = "cancelled".into();
+        let mut resp = Value::Null;
+        if hand_off.is_none() {
+            if turns >= MAX_TURNS {
+                out.stopped = "turns".into();
                 break;
             }
-            Err(e) => {
-                ctl.line(format!("Error: {e}"));
-                out.stopped = "error".into();
-                out.error = Some(e);
+            turns += 1;
+            let body = request_body(&mode, &prov.model, &effort, can_build, &messages);
+            match call_agent(&client, r, &body, ctl, pi + 1 < chain.len()).await {
+                Ok(v) => resp = v,
+                Err(e) if e == "stopped" => {
+                    out.stopped = "cancelled".into();
+                    break;
+                }
+                Err(e) => {
+                    if pi + 1 < chain.len() {
+                        hand_off = Some(e);
+                    } else {
+                        ctl.line(format!("Error: {e}"));
+                        out.stopped = if chain.len() > 1 { "exhausted".into() } else { "error".into() };
+                        out.usage.by_provider[pi].note = e.clone();
+                        out.error = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(reason) = hand_off {
+            // Pause, save where things stand, and give the work to the next agent.
+            if pi + 1 >= chain.len() {
+                ctl.line(format!("{} {reason}, and there's no other agent to hand off to.", prov.name));
+                out.stopped = "exhausted".into();
+                out.error = Some(format!("{} {reason}", prov.name));
                 break;
             }
-        };
+            let reason = reason.strip_prefix(&format!("{} ", prov.name)).map(str::to_string).unwrap_or(reason);
+            let h = snapshot(&prov.name, &reason, &changes, &notes, &recent, &last_build, out.usage.cost_usd);
+            h.save(&root);
+            let next = &chain[pi + 1].provider;
+            ctl.line(format!("Paused: {} {reason}. Saved where things stand in {HANDOFF_MD}.", prov.name));
+            ctl.line(format!("Handing off to {} ({})…", next.name, model_label(&next.model)));
+            out.handoffs.push(format!("{} → {}: {reason}", prov.name, next.name));
+            out.usage.by_provider[pi].state = "done".into();
+            out.usage.by_provider[pi].note = reason.clone();
+            pi += 1;
+            out.usage.by_provider[pi].state = "working".into();
+            out.usage.active = next.name.clone();
+            out.usage.model = next.model.clone();
+            (ctl.event)(Event::Usage { usage: out.usage.clone() });
+            // A fresh conversation: the next agent reads the folder as it is now, plus the handoff.
+            messages = vec![json!({ "role": "user", "content": start_text(Some(&h), None) })];
+            pending_chars = messages[0]["content"].as_str().map_or(0, str::len);
+            last_prompt = 8_000;
+            last_call = Instant::now() - Duration::from_secs(300);
+            continue;
+        }
         last_call = Instant::now();
-        let answered_by = resp["model"].as_str().unwrap_or(&model).to_string();
-        out.usage.add(&answered_by, &resp["usage"]);
-        let u = &resp["usage"];
-        last_prompt = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"].iter().map(|k| u[k].as_u64().unwrap_or(0)).sum();
+        let answered_by = resp["model"].as_str().unwrap_or(&prov.model).to_string();
+        let u = resp["usage"].clone();
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let (p, _) = crate::providers::price_of(prov, &answered_by, n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens"));
+        let cost = out.usage.add_priced(&answered_by, &u, p);
+        last_prompt = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"].iter().map(|k| n(k)).sum();
+        {
+            let ps = &mut out.usage.by_provider[pi];
+            ps.requests += 1;
+            ps.tokens += last_prompt;
+            ps.cost_usd += cost;
+        }
         (ctl.event)(Event::Usage { usage: out.usage.clone() });
         let content = resp["content"].as_array().cloned().unwrap_or_default();
         let stop = resp["stop_reason"].as_str().unwrap_or("").to_string();
         let text: String = content.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
         if stop == "refusal" {
             let why = resp["stop_details"]["explanation"].as_str().unwrap_or("");
-            ctl.line(format!("Claude declined to go on{}.", if why.is_empty() { String::new() } else { format!(": {why}") }));
+            ctl.line(format!("{} declined to go on{}.", prov.name, if why.is_empty() { String::new() } else { format!(": {why}") }));
             out.stopped = "refusal".into();
             out.summary = text;
             break;
@@ -1490,6 +1758,10 @@ pub async fn run(key: &str, src: &Path, opts: &AgentOptions, ctl: &Control<'_>) 
         }
         if !text.trim().is_empty() {
             ctl.line(format!("Claude: {}", text.trim().chars().take(300).collect::<String>()));
+            notes.push(text.trim().chars().take(800).collect());
+            if notes.len() > 12 {
+                notes.remove(0);
+            }
         }
         let mut results: Vec<Value> = vec![];
         pending_chars = 0;
@@ -1505,7 +1777,10 @@ pub async fn run(key: &str, src: &Path, opts: &AgentOptions, ctl: &Control<'_>) 
                 let r = if name == "run_build" {
                     ctl.line("Running the build check…");
                     match &builder {
-                        Some(b) => build_now(root.clone(), b.clone()).await.map(|r| (format!("{}\n{}", r.summary, r.details), format!("Build check: {}", r.summary))),
+                        Some(b) => build_now(root.clone(), b.clone()).await.map(|r| {
+                            last_build = Some(format!("{}\n{}", r.summary, cut_text(&r.details, 6_000)));
+                            (format!("{}\n{}", r.summary, r.details), format!("Build check: {}", r.summary))
+                        }),
                         None => Err("there's no build check for this project".into()),
                     }
                 } else {
@@ -1513,15 +1788,20 @@ pub async fn run(key: &str, src: &Path, opts: &AgentOptions, ctl: &Control<'_>) 
                 };
                 match r {
                     Ok((t, log)) => {
-                        ctl.line(log);
+                        ctl.line(log.clone());
+                        recent.push_back(log);
                         (t, false)
                     }
                     Err(e) => {
                         ctl.line(format!("{name}: {e}"));
+                        recent.push_back(format!("{name} failed: {}", e.chars().take(200).collect::<String>()));
                         (e, true)
                     }
                 }
             };
+            while recent.len() > 25 {
+                recent.pop_front();
+            }
             pending_chars += text.len();
             results.push(json!({ "type": "tool_result", "tool_use_id": id, "content": cut_text(&text, MAX_RESULT_CHARS), "is_error": is_error }));
         }
@@ -1545,6 +1825,7 @@ pub async fn run(key: &str, src: &Path, opts: &AgentOptions, ctl: &Control<'_>) 
             match build_now(root.clone(), b.clone()).await {
                 Ok(r) => {
                     ctl.line(format!("Build after: {}", r.summary));
+                    last_build = Some(format!("{}\n{}", r.summary, cut_text(&r.details, 6_000)));
                     out.build_after = Some(r);
                 }
                 Err(e) if e == "stopped" => {}
@@ -1559,10 +1840,26 @@ pub async fn run(key: &str, src: &Path, opts: &AgentOptions, ctl: &Control<'_>) 
             "cap" => "The run reached its spend cap before Claude finished, so there's no summary from Claude. The changes it made so far are in this folder.".into(),
             "cancelled" => "Stopped before Claude finished. The changes it made so far are in this folder.".into(),
             "turns" => "The run reached rekit's limit of steps before Claude finished.".into(),
+            "exhausted" => "Every agent ran out before the work was finished. The changes so far are in this folder, and HANDOFF.md says where things stand. Add another agent or wait for the limit to reset, then Resume.".into(),
             _ => out.error.clone().unwrap_or_default(),
         };
     }
-    let report = report_md(&mode, &model, &effort, &out, &changes, &est);
+    // A run that didn't finish leaves a handoff, so Resume can carry on later.
+    if out.stopped == "done" {
+        let _ = std::fs::remove_file(root.join(HANDOFF_JSON));
+        let _ = std::fs::remove_file(root.join(HANDOFF_MD));
+    } else if out.stopped != "refusal" {
+        let why = match out.stopped.as_str() {
+            "cap" => format!("the run reached its {} spend cap", usd(cap)),
+            "cancelled" => "it was stopped by the person".to_string(),
+            "turns" => "the run reached rekit's step limit".to_string(),
+            _ => out.error.clone().unwrap_or_else(|| "it stopped".into()),
+        };
+        let from = chain[pi].provider.name.clone();
+        snapshot(&from, &why, &changes, &notes, &recent, &last_build, out.usage.cost_usd).save(&root);
+        out.can_resume = true;
+    }
+    let report = report_md(&mode, &effort, &out, &changes, &est);
     let _ = std::fs::write(root.join("AI_REPORT.md"), report);
     out.report = copy.join("AI_REPORT.md").display().to_string();
     ctl.line(format!(
@@ -1575,20 +1872,22 @@ pub async fn run(key: &str, src: &Path, opts: &AgentOptions, ctl: &Control<'_>) 
     Ok(out)
 }
 
-fn report_md(mode: &str, model: &str, effort: &str, o: &Outcome, ch: &Changes, est: &Estimate) -> String {
+fn report_md(mode: &str, effort: &str, o: &Outcome, ch: &Changes, est: &Estimate) -> String {
     let title = if mode == "build" { "Make it build" } else { "Clean up" };
     let why = match o.stopped.as_str() {
-        "done" => "Claude finished",
+        "done" => "finished",
         "cap" => "stopped at the spend cap",
         "cancelled" => "stopped by you",
         "turns" => "stopped at rekit's step limit",
-        "refusal" => "Claude declined to continue",
+        "refusal" => "the agent declined to continue",
+        "exhausted" => "every agent ran out (see HANDOFF.md; Resume carries on)",
         _ => "stopped by an error",
     };
+    let names: Vec<String> = o.usage.by_provider.iter().filter(|p| p.requests > 0 || p.state != "waiting").map(|p| format!("{} ({})", p.name, model_label(&p.model))).collect();
     let mut r = format!(
         "# AI {title}\n\nWritten by rekit after a run with {} ({effort} effort). This folder is a copy; the original is unchanged.\n\n\
          - **Result:** {why}\n- **Cost:** {} of a {} cap (estimate was {}–{}), {} requests, {} tokens ({} read from cache)\n- **Files changed:** {}\n- **Renames:** {}\n",
-        model_label(model),
+        if names.is_empty() { model_label(&o.usage.model) } else { names.join(", then ") },
         usd(o.usage.cost_usd),
         usd(o.usage.cap_usd),
         usd(est.low),
@@ -1605,10 +1904,26 @@ fn report_md(mode: &str, model: &str, effort: &str, o: &Outcome, ch: &Changes, e
     if let Some(b) = &o.build_after {
         r.push_str(&format!("- **Build after:** {}\n", b.summary));
     }
-    if o.usage.model != model && !o.usage.model.is_empty() {
-        r.push_str(&format!("- **Note:** some answers came from {} (Anthropic's fallback model).\n", model_label(&o.usage.model)));
+    if o.usage.by_provider.len() > 1 || !o.handoffs.is_empty() {
+        r.push_str("\n## Agents\n\n| Agent | Model | Requests | Spent | Own cap | |\n|---|---|---|---|---|---|\n");
+        for p in &o.usage.by_provider {
+            r.push_str(&format!(
+                "| {} | {} | {} | {}{} | {} | {} |\n",
+                p.name,
+                p.model,
+                p.requests,
+                usd(p.cost_usd),
+                if p.price_known { "" } else { " (price unknown)" },
+                if p.cap_usd > 0.0 { usd(p.cap_usd) } else { "–".into() },
+                p.note.replace('|', "/")
+            ));
+        }
+        for h in &o.handoffs {
+            r.push_str(&format!("\n- Handoff: {h}"));
+        }
+        r.push('\n');
     }
-    r.push_str(&format!("\n## Claude's summary\n\n{}\n", if o.summary.trim().is_empty() { "(none)" } else { o.summary.trim() }));
+    r.push_str(&format!("\n## Summary\n\n{}\n", if o.summary.trim().is_empty() { "(none)" } else { o.summary.trim() }));
     if !ch.renames.is_empty() {
         r.push_str("\n## Renames\n\n| Was | Now | Places |\n|---|---|---|\n");
         for (a, b, n) in &ch.renames {
@@ -1625,6 +1940,27 @@ fn report_md(mode: &str, model: &str, effort: &str, o: &Outcome, ch: &Changes, e
         r.push_str(&format!("\n## Build errors left\n\n```\n{}\n```\n", cut_text(&b.details, 20_000)));
     }
     r
+}
+
+// ------------------------------------------------------------ the tools, for an outside client (MCP)
+
+/// The source tools (list, read, search, edit, write, rename everywhere, build
+/// check) on a folder, for a client such as Claude connected over MCP. Same
+/// rules as in a run: paths stay inside, links aren't followed, build files
+/// can't be changed. Blocking. (Used by the web server's connector, mcp.rs.)
+#[allow(dead_code)]
+pub fn source_tool(root: &Path, name: &str, input: &Value) -> Result<String, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let files = walk(&root);
+    let builder = detect_builder(&root, &files).filter(|b| b.available);
+    let mut changes = Changes::default();
+    run_tool(&root, name, input, builder.as_ref(), &mut changes, &|| false).map(|(t, _)| cut_text(&t, MAX_RESULT_CHARS))
+}
+
+/// The source tools' definitions (Anthropic tool format).
+#[allow(dead_code)]
+pub fn source_tool_defs() -> Value {
+    tools("cleanup", true)
 }
 
 #[cfg(test)]
@@ -1840,6 +2176,10 @@ mod run_tests {
         (port, h)
     }
 
+    pub(crate) fn claude(key: &str) -> Vec<Ready> {
+        vec![Ready { provider: crate::providers::default_list().remove(0), key: Some(key.into()) }]
+    }
+
     fn reply(stop: &str, content: Value) -> Value {
         json!({
             "model": "claude-opus-5-5", "stop_reason": stop, "content": content,
@@ -1873,8 +2213,8 @@ mod run_tests {
             }
         };
         let ctl = Control { cancelled: &no, event: &ev };
-        let opts = AgentOptions { mode: "cleanup".into(), model: String::new(), effort: "medium".into(), cap_usd: 5.0, focus: "it's a platformer".into() };
-        let o = run("sk-test", &d, &opts, &ctl).await.unwrap();
+        let opts = AgentOptions { mode: "cleanup".into(), model: String::new(), effort: "medium".into(), cap_usd: 5.0, focus: "it's a platformer".into(), ..Default::default() };
+        let o = run(&claude("sk-test"), &[], &d, &opts, &ctl).await.unwrap();
         let bodies = server.join().unwrap();
         assert_eq!(o.stopped, "done");
         assert_eq!(o.summary, "Renamed the life counter and fixed main.");
@@ -1910,9 +2250,9 @@ mod run_tests {
         let no = || false;
         let ev = |_e: Event| {};
         let ctl = Control { cancelled: &no, event: &ev };
-        let opts = AgentOptions { mode: "cleanup".into(), model: "claude-opus-5-5".into(), effort: String::new(), cap_usd: 0.05, focus: String::new() };
+        let opts = AgentOptions { mode: "cleanup".into(), model: "claude-opus-5-5".into(), effort: String::new(), cap_usd: 0.05, focus: String::new(), ..Default::default() };
         // No server at all: the run must stop on the cap before asking.
-        let o = run("sk-test", &d, &opts, &ctl).await.unwrap();
+        let o = run(&claude("sk-test"), &[], &d, &opts, &ctl).await.unwrap();
         assert_eq!(o.stopped, "cap");
         assert_eq!(o.usage.requests, 0);
         assert!(std::fs::read_to_string(PathBuf::from(&o.dir).join("AI_REPORT.md")).unwrap().contains("stopped at the spend cap"));
@@ -1926,8 +2266,195 @@ mod run_tests {
         let no = || false;
         let ev = |_e: Event| {};
         let ctl = Control { cancelled: &no, event: &ev };
-        let opts = AgentOptions { mode: "build".into(), model: String::new(), effort: String::new(), cap_usd: 1.0, focus: String::new() };
-        let e = run("sk-test", &d, &opts, &ctl).await.unwrap_err();
+        let opts = AgentOptions { mode: "build".into(), model: String::new(), effort: String::new(), cap_usd: 1.0, focus: String::new(), ..Default::default() };
+        let e = run(&claude("sk-test"), &[], &d, &opts, &ctl).await.unwrap_err();
         assert!(e.contains("no build check for Lua"), "{e}");
+    }
+
+    /// A fake API for several agents at once: answers each request with the
+    /// next scripted (status, body), and hands back each request's head and body.
+    fn fake_multi(replies: Vec<(u16, Value)>) -> (u16, std::thread::JoinHandle<Vec<(String, Value)>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let mut got = vec![];
+            for (status, reply) in replies {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 65536];
+                let body_start;
+                loop {
+                    let n = sock.read(&mut chunk).unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(h) = text.find("\r\n\r\n") {
+                        let len = text[..h]
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                            .unwrap_or(0);
+                        if buf.len() >= h + 4 + len {
+                            body_start = h + 4;
+                            break;
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..body_start]).to_ascii_lowercase();
+                got.push((head, serde_json::from_slice::<Value>(&buf[body_start..]).unwrap()));
+                let r = reply.to_string();
+                write!(sock, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", r.len(), r).unwrap();
+            }
+            got
+        });
+        (port, h)
+    }
+
+    fn local_agent(port: u16) -> Ready {
+        Ready {
+            provider: crate::providers::Provider {
+                id: "backup".into(), name: "Backup model".into(), kind: "openai".into(),
+                base_url: format!("http://127.0.0.1:{port}/v1"), model: "qwen3-coder".into(), enabled: true,
+                cap_usd: 0.0, price_in: 1.0, price_out: 2.0,
+            },
+            key: Some("sk-oa".into()),
+        }
+    }
+
+    fn oa_reply(finish: &str, content: Option<&str>, calls: Value) -> Value {
+        json!({ "model": "qwen3-coder", "choices": [{ "finish_reason": finish, "message": { "content": content, "tool_calls": calls } }],
+                "usage": { "prompt_tokens": 1000, "completion_tokens": 100 } })
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn out_of_credit_hands_off_to_the_next_agent() {
+        let _turn = crate::ai_core::tests::FAKE_API.lock().unwrap_or_else(|e| e.into_inner());
+        let d = c_project("handoff");
+        let (port, server) = fake_multi(vec![
+            (200, reply("tool_use", json!([
+                { "type": "text", "text": "Plan: FUN_00401000 takes a life away; renaming it first." },
+                { "type": "tool_use", "id": "t1", "name": "rename_symbol", "input": { "old_name": "FUN_00401000", "new_name": "lose_life" } }
+            ]))),
+            (400, json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "Your credit balance is too low to access the Anthropic API." } })),
+            (200, oa_reply("tool_calls", None, json!([{ "id": "c1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"src/00402000_main.c\",\"old_text\":\" + undefined_thing\",\"new_text\":\"\"}" } }]))),
+            (200, oa_reply("stop", Some("Picked up from the handoff and fixed main."), Value::Null)),
+        ]);
+        std::env::set_var("REKIT_ANTHROPIC_URL", format!("http://127.0.0.1:{port}/v1/messages"));
+        let lines = Mutex::new(Vec::<String>::new());
+        let no = || false;
+        let ev = |e: Event| if let Event::Line { text } = e { lines.lock().unwrap().push(text) };
+        let ctl = Control { cancelled: &no, event: &ev };
+        let mut chain = claude("sk-test");
+        chain.push(local_agent(port));
+        let opts = AgentOptions { mode: "cleanup".into(), cap_usd: 5.0, ..Default::default() };
+        let o = run(&chain, &[], &d, &opts, &ctl).await.unwrap();
+        let got = server.join().unwrap();
+        assert_eq!(o.stopped, "done", "{:?}", lines.lock().unwrap());
+        assert_eq!(o.handoffs.len(), 1);
+        assert!(o.handoffs[0].starts_with("Claude (Anthropic API) → Backup model: is out of credit"), "{}", o.handoffs[0]);
+        assert_eq!((o.files_changed, o.renames), (3, 1));
+        assert_eq!(o.summary, "Picked up from the handoff and fixed main.");
+        // The second agent got an OpenAI-style request with its own key, starting from the handoff.
+        let (head, body) = &got[2];
+        assert!(head.starts_with("post /v1/chat/completions") && head.contains("authorization: bearer sk-oa"), "{head}");
+        assert_eq!(body["model"], "qwen3-coder");
+        let first = body["messages"][1]["content"].as_str().unwrap();
+        assert!(first.contains("# Handoff: Clean up") && first.contains("FUN_00401000 → lose_life") && first.contains("Plan: FUN_00401000 takes a life away"), "{first}");
+        assert!(body["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "rename_symbol"));
+        // Spend is kept for each agent; the second at its own prices (2 x (1000*1 + 100*2) / 1e6).
+        let by = &o.usage.by_provider;
+        assert_eq!((by[0].requests, by[1].requests), (1, 2));
+        assert!((by[1].cost_usd - 0.0024).abs() < 1e-9, "{}", by[1].cost_usd);
+        assert!((o.usage.cost_usd - by[0].cost_usd - by[1].cost_usd).abs() < 1e-9);
+        assert_eq!((by[0].state.as_str(), by[1].state.as_str()), ("done", "working"));
+        // Finished: no handoff left behind, and the report names both agents.
+        let copy = PathBuf::from(&o.dir);
+        assert!(!copy.join(HANDOFF_MD).exists() && !copy.join(HANDOFF_JSON).exists());
+        let report = std::fs::read_to_string(copy.join("AI_REPORT.md")).unwrap();
+        assert!(report.contains("## Agents") && report.contains("Backup model"), "{report}");
+        assert!(lines.lock().unwrap().iter().any(|l| l.starts_with("Paused: Claude (Anthropic API) is out of credit")));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn every_agent_out_saves_a_handoff_and_resume_carries_on() {
+        let _turn = crate::ai_core::tests::FAKE_API.lock().unwrap_or_else(|e| e.into_inner());
+        let d = c_project("resume");
+        let (port, server) = fake_multi(vec![
+            (200, reply("tool_use", json!([
+                { "type": "tool_use", "id": "t1", "name": "rename_symbol", "input": { "old_name": "FUN_00401000", "new_name": "lose_life" } }
+            ]))),
+            (401, json!({ "type": "error", "error": { "type": "authentication_error", "message": "invalid x-api-key" } })),
+            (402, json!({ "error": { "message": "insufficient_quota" } })),
+        ]);
+        std::env::set_var("REKIT_ANTHROPIC_URL", format!("http://127.0.0.1:{port}/v1/messages"));
+        let no = || false;
+        let ev = |_e: Event| {};
+        let ctl = Control { cancelled: &no, event: &ev };
+        let mut chain = claude("sk-test");
+        chain.push(local_agent(port));
+        let opts = AgentOptions { mode: "cleanup".into(), cap_usd: 5.0, focus: "a platformer".into(), ..Default::default() };
+        let o = run(&chain, &[], &d, &opts, &ctl).await.unwrap();
+        server.join().unwrap();
+        assert_eq!(o.stopped, "exhausted");
+        assert!(o.can_resume);
+        let copy = PathBuf::from(&o.dir);
+        let h = Handoff::load(&copy).unwrap();
+        assert_eq!(h.renames[0].1, "lose_life");
+        assert_eq!(h.from, "Backup model");
+        assert!(std::fs::read_to_string(copy.join(HANDOFF_MD)).unwrap().contains("FUN_00401000 → lose_life"));
+
+        // Later, with an agent that works: Resume continues in the same folder.
+        let (port, server) = fake_multi(vec![(200, oa_reply("stop", Some("Finished the rest."), Value::Null))]);
+        let resume = AgentOptions { resume: true, cap_usd: 5.0, ..Default::default() };
+        let o2 = run(&[local_agent(port)], &[], &copy, &resume, &ctl).await.unwrap();
+        let got = server.join().unwrap();
+        assert_eq!(o2.stopped, "done");
+        assert_eq!(PathBuf::from(&o2.dir), copy, "no new copy");
+        assert_eq!(o2.renames, 1, "the earlier renames count too");
+        let first = got[0].1["messages"][1]["content"].as_str().unwrap();
+        assert!(first.contains("# Handoff") && first.contains("The person adds: a platformer"), "{first}");
+        assert!(!copy.join(HANDOFF_JSON).exists());
+        // Nothing to resume from in a folder without a handoff.
+        assert!(run(&[local_agent(port)], &[], &d, &resume, &ctl).await.unwrap_err().contains("no handoff"));
+    }
+
+    #[tokio::test]
+    async fn an_agents_own_cap_hands_off_before_it_spends() {
+        let d = c_project("owncap");
+        let (port, server) = fake_multi(vec![(200, oa_reply("stop", Some("Done by the second."), Value::Null))]);
+        let no = || false;
+        let ev = |_e: Event| {};
+        let ctl = Control { cancelled: &no, event: &ev };
+        let mut chain = claude("sk-test");
+        chain[0].provider.cap_usd = 0.05; // less than one Opus request could cost
+        chain.push(local_agent(port));
+        let opts = AgentOptions { mode: "cleanup".into(), cap_usd: 5.0, ..Default::default() };
+        let o = run(&chain, &[], &d, &opts, &ctl).await.unwrap();
+        server.join().unwrap();
+        assert_eq!(o.stopped, "done");
+        assert_eq!(o.usage.by_provider[0].requests, 0);
+        assert!(o.handoffs[0].contains("reached its own $0.05 cap"), "{:?}", o.handoffs);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn explain_falls_back_to_the_next_agent() {
+        let _turn = crate::ai_core::tests::FAKE_API.lock().unwrap_or_else(|e| e.into_inner());
+        let answer = json!({ "summary": "s", "name": "lose_life", "name_reason": "r", "function_comment": "c",
+            "comments": [{ "address": "0x401005", "text": "t" }], "confidence": "medium" });
+        let (port, server) = fake_multi(vec![
+            (429, json!({ "type": "error", "error": { "type": "rate_limit_error", "message": "slow down" } })),
+            // The local model wraps its JSON in a code fence.
+            (200, oa_reply("stop", Some(&format!("```json\n{answer}\n```")), Value::Null)),
+        ]);
+        std::env::set_var("REKIT_ANTHROPIC_URL", format!("http://127.0.0.1:{port}/v1/messages"));
+        let mut chain = claude("sk-test");
+        chain.push(local_agent(port));
+        let opts = crate::ai_core::AiOptions { model: String::new(), effort: "low".into() };
+        let e = crate::ai_core::explain_chain(&chain, &[], &crate::ai_core::tests::ctx(), &opts).await.unwrap();
+        let got = server.join().unwrap();
+        assert_eq!((e.name.as_str(), e.provider.as_str()), ("lose_life", "Backup model"));
+        assert!(e.skipped[0].contains("rate limit"), "{:?}", e.skipped);
+        assert_eq!(got[1].1["response_format"]["type"], "json_schema");
     }
 }

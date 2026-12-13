@@ -147,7 +147,14 @@ the allowed Discord user IDs). Recommended shape, all in the files above:
    and add Caddy's `forward_auth` to oauth2-proxy before it (and route `/oauth2/*` to
    oauth2-proxy). That way requests still reach Rekit straight from Caddy, so live
    progress streaming and large uploads keep working.
-3. Leave `/healthz` reachable from inside Docker (the updater checks it from inside the
+3. Let the **Claude connector's** paths past the outside login (Claude's servers can't sign
+   in to Discord; these paths have their own OAuth sign-in and token check): `/mcp`,
+   `/.well-known/oauth-protected-resource*`, `/.well-known/oauth-authorization-server`,
+   `/oauth/register`, `/oauth/token`, `/oauth/revoke`. In Caddy, a `@connector path ...`
+   matcher with its own `reverse_proxy rekit:8080` placed before the `forward_auth` block
+   (inside a `route { }` so the order holds). `/oauth/authorize` is the page the person
+   approves on in their browser and can stay behind the login.
+4. Leave `/healthz` reachable from inside Docker (the updater checks it from inside the
    container, so it isn't affected by the outside login).
 
 **Keep Rekit's own password on** as a second layer; don't set `REKIT_NO_AUTH` (it only
@@ -187,6 +194,8 @@ even when nothing changed). Status: `systemctl list-timers rekit-update.timer`,
 | stop / start | `docker compose down` / `docker compose up -d` |
 | change password | edit `REKIT_PASSWORD` in `.env`, then `docker compose up -d` (signs everyone out) |
 | set the Anthropic key (Explain, Clean up, Make it build) | owner pastes it in Settings › AI on the site (preferred), or `ANTHROPIC_API_KEY=` in `.env` + `docker compose up -d` |
+| add more AI agents (other models, OpenAI-compatible, local) | owner adds them in Settings › AI › Agents; keys stay on the server (`/data/secrets/provider-keys.json`, 600) |
+| Claude connector | owner copies the address from Settings › Claude connector into Claude › Settings › Connectors; disconnect there too. `REKIT_MCP=0` in `.env` turns it off |
 | update Rekit now | `./update.sh --apply` (or Settings › Updates › Update now on the site) |
 | see / delete stored files | owner uses **Files** on the site; folders untouched for `REKIT_KEEP_DAYS` (default 30) are deleted automatically |
 | free all disk (deletes every upload and result) | `docker compose exec rekit sh -c 'rm -rf /data/files/* /data/out/* /data/runs/*'` |

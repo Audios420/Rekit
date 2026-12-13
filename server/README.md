@@ -100,6 +100,71 @@ When it finishes, open **https://rekit.yourdomain.com** and sign in with
 your password. The padlock in the address bar means HTTPS is working; Caddy
 got the certificate by itself and renews it.
 
+## Use rekit from Claude (custom connector)
+
+You can add your rekit site to Claude as a connector. Claude (claude.ai, the Claude
+desktop and mobile apps, and Claude Code) can then use rekit itself, on your own Claude
+plan: list your uploads, identify a program, read and decompile functions, rename and
+comment them, recover or export source, read and edit the recovered source, run the
+build check, and (if you ask) start rekit's own Clean up / Make it build run.
+
+1. In the site, open **Settings › Claude connector** and press **Copy**. The address is
+   `https://YOUR.DOMAIN/mcp`.
+2. In Claude, open **Settings › Connectors**, choose **Add custom connector**, name it
+   `rekit` and paste the address. Leave the advanced OAuth settings empty.
+3. Press **Connect**. Claude opens a rekit page that says who is asking and where the
+   approval goes (`claude.ai`); type rekit's password and press **Allow**.
+4. In a chat, turn the rekit connector on and ask, for example: *"Use rekit: what's in my
+   files? Recover the source of game.exe, then rename the functions in the level loader."*
+
+For Claude Code: `claude mcp add --transport http rekit https://YOUR.DOMAIN/mcp`, then
+`/mcp` to sign in the same way.
+
+Good to know:
+
+- Claude signs in with OAuth (it registers itself, then you approve with the password).
+  Only Claude's own return addresses are accepted. Access lasts an hour and renews
+  itself for up to 30 days of not being used; **Settings › Claude connector** lists what's
+  connected, with **Disconnect**. Changing `REKIT_PASSWORD` disconnects everything.
+- The connector reaches only rekit's data folder (uploads, results, runs), like the site.
+  Upload programs on the site first; Claude can't send files to rekit.
+- Edits from Claude change the folder they're made in; Claude is told to copy it first
+  (`rekit_source_copy`). Build files can't be changed.
+- `rekit_ai_run` spends from the API keys in Settings › AI, up to the cap it's given.
+- Long work (recover, export) runs as a job: Claude starts it and checks on it, and it
+  also shows under **Runs**.
+- The sign-in uses the address you reached the site at (Caddy tells rekit it's HTTPS).
+  If the address in Settings is wrong, set `REKIT_PUBLIC_URL=https://YOUR.DOMAIN` in
+  `.env`. `REKIT_MCP=0` turns the connector off.
+- **Behind a Discord (or other) login in front of rekit:** Claude's servers can't get
+  through that login, so let these paths past it in `Caddyfile.local` (they have their
+  own sign-in): `/mcp`, `/.well-known/oauth-protected-resource*`,
+  `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/token`,
+  `/oauth/revoke`. Keep `/oauth/authorize` (the approval page you see) behind it if you
+  like. See [README-FOR-AI-AGENT.md](README-FOR-AI-AGENT.md#adding-a-login-in-front-eg-discord).
+
+## AI agents and handoff
+
+**Settings › AI › Agents** lists the AI models rekit uses for Explain, Clean up and Make
+it build, in the order it tries them. The first is Claude through your Anthropic API key;
+add more with **Add agent**: another Claude model, OpenAI, OpenRouter, any
+OpenAI-compatible service, or a local model (Ollama, LM Studio). For each one: its model
+name, its address, its key (stored on the server, never shown again), its own spend cap
+per run, and its price per million tokens if rekit doesn't know it. **Test** sends it a
+one-line question.
+
+When the agent doing a run runs out (no credit, quota or rate limit, its own cap, or an
+error it doesn't recover from), rekit pauses, writes `HANDOFF.md` in the working copy
+(what's done, the latest build check, what the agent said, what's left), and carries on
+with the next agent from there. If every agent runs out, the run stops with the handoff
+saved; add an agent or wait for a limit to reset, then press **Resume**. The run's
+spend cap covers all agents together, and `AI_REPORT.md` shows what each one did and spent.
+
+A local model on the server itself is reached from the rekit container at
+`http://host.docker.internal:11434/v1` (Ollama); add
+`extra_hosts: ["host.docker.internal:host-gateway"]` to the rekit service in
+`docker-compose.override.yml`.
+
 ## Updates
 
 Rekit keeps itself up to date. Every night it checks GitHub, and when there's a newer
@@ -149,9 +214,12 @@ the provider's firewall too, and look at `docker compose logs caddy`.
   other websites. The pages allow scripts only from your server.
 - rekit-web only runs rekit's own analysis commands, and only on files in its
   data folder. Uploaded programs are analyzed, never run.
-- The Anthropic API key (Settings › AI) is stored on the server, readable only
-  by rekit, and never sent back to the browser. You can instead put it in
-  `.env` as `ANTHROPIC_API_KEY`.
+- API keys (Settings › AI) are stored on the server, readable only
+  by rekit, and never sent back to the browser. You can instead put the Anthropic
+  key in `.env` as `ANTHROPIC_API_KEY`.
+- The Claude connector (`/mcp`) needs an OAuth token that only someone who knows
+  the password can approve; wrong passwords on its approval page count toward the
+  same lockout. Only hashes of its tokens are stored.
 - rekit-web itself isn't reachable from the internet; only Caddy (HTTPS) is.
 - Use a long random password, and keep the server updated
   (`apt update && apt upgrade` now and then).
@@ -168,6 +236,9 @@ In `.env`:
 | `REKIT_MAX_UPLOAD_MB` | biggest upload | 2048 |
 | `REKIT_MAX_JOBS` | rekit runs at once; the rest wait their turn | 2 |
 | `REKIT_KEEP_DAYS` | delete uploads and results untouched this many days (0 = never) | 30 |
+| `REKIT_PUBLIC_URL` | the site's address, for the Claude connector's sign-in, if the one worked out from the request is wrong | from the request |
+| `REKIT_MCP` | `0` turns the Claude connector off | on |
+| `REKIT_MCP_REDIRECTS` | extra OAuth return addresses to allow, comma-separated (Claude's are built in) | none |
 
 ## Without a domain
 
