@@ -817,7 +817,9 @@ impl Engine<'_> {
                     continue;
                 }
                 // A hostile file can put a section at the very top of the address space.
-                let Some(addr) = s.addr.checked_add(i as u64) else { break };
+                let Some(addr) = s.addr.checked_add(i as u64) else {
+                    break;
+                };
                 if !self.known.contains(&addr) && !self.a.owner.contains_key(&addr) {
                     out.push(addr);
                     if out.len() >= 100_000 {
