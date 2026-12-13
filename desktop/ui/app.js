@@ -1096,7 +1096,8 @@ async function runRecover() {
   R.running = true;
   $('#rec-run').disabled = true;
   $('#rec-where').hidden = true;
-  const slow = R.det.kind === 'native' ? ' Native code decompiles every function, so this can take a while.' : '';
+  const slow = (R.det.kind === 'native' ? ' Native code decompiles every function, so this can take a while.' : '')
+    + (window.REKIT_WEB ? ' It runs on the server: you can close this page and find it later in Runs.' : '');
   $('#rec-body').insertAdjacentHTML('beforeend', `<div class="more" id="rec-spin"><span class="spinner"></span>Recovering…${esc(slow)}</div>`);
   const args = ['recover', R.file, '--json', ...(R.det.kind === 'native' ? nativeArgs() : toolArgs())];
   if (R.out) args.push('--out', R.out);

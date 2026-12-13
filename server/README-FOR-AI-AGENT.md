@@ -74,7 +74,10 @@ else (logs, chat summaries kept by other systems, files outside `.env`).
 Options: `--no-auto-update` to turn off nightly updates, `--password PW` to set a specific password (10+ characters, no `$`, quotes,
 spaces or backslashes), `--no-caddy` (see below), `--skip-dns-check` (when a CDN such as
 Cloudflare proxies the domain, so DNS shows the CDN's IP; then set Cloudflare SSL mode to
-"Full").
+"Full"). Cloudflare drops any request that hasn't started answering after 100 seconds
+("HTTP 524"); rekit-web is built for that: long runs (Recover, Export source, Decompile,
+Automatic, Clean up) start as jobs that the page follows with short requests, and other slow
+answers send a space every 15 seconds while they work. Nothing to set up.
 
 ## Verify
 

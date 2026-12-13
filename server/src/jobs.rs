@@ -23,6 +23,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 /// Commands that can take minutes: always run as jobs.
 pub const LONG: &[&str] = &["decompile", "export", "recover"];
+
+/// Is `rekit <args>` a long run (a job)? `recover --detect` only looks at the file.
+pub fn is_long(args: &[String]) -> bool {
+    args.first().is_some_and(|c| LONG.contains(&c.as_str())) && !args.iter().any(|a| a == "--detect")
+}
 const MAX_LINES: usize = 3000;
 const KEEP_FINISHED: u64 = 7 * 86400;
 const MAX_JOBS: usize = 200;
@@ -480,9 +485,17 @@ pub fn follow(cell: Arc<Cell>, from: u64) -> Response {
 
 /// The page's streamed run (rekit_stream): a job, followed.
 pub fn stream(app: &Shared, session: &str, client_id: u64, args: Vec<String>) -> Result<Response, ApiError> {
-    let cell = start_command(app, args)?;
-    app.tasks.by_client.lock().unwrap().insert((session.to_string(), client_id), cell.id);
+    let cell = start_client(app, session, Some(client_id), args)?;
     Ok(follow(cell, 0))
+}
+
+/// A job the page started with its own run id (so its Cancel button works).
+pub fn start_client(app: &Shared, session: &str, client_id: Option<u64>, args: Vec<String>) -> Result<Arc<Cell>, String> {
+    let cell = start_command(app, args)?;
+    if let Some(id) = client_id {
+        app.tasks.by_client.lock().unwrap().insert((session.to_string(), id), cell.id);
+    }
+    Ok(cell)
 }
 
 // ------------------------------------------------------------ Automatic

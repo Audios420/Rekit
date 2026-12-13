@@ -22,6 +22,7 @@ mod auth;
 mod files;
 mod keys;
 mod jobs;
+mod keepalive;
 mod run;
 mod storage;
 mod updates;
@@ -158,6 +159,9 @@ async fn static_file(UrlPath(name): UrlPath<String>) -> axum::response::Response
 
 // ------------------------------------------------------------ invoke
 
+/// Commands that can take longer than a proxy waits for an answer: see `keepalive`.
+const SLOW: &[&str] = &["rekit", "ai_explain", "agent_scan", "files_list"];
+
 /// The desktop window's commands, over HTTP: POST /api/invoke/<command> with the same arguments.
 async fn invoke(
     State(app): State<Shared>,
@@ -166,18 +170,21 @@ async fn invoke(
     body: Option<Json<Value>>,
 ) -> Result<axum::response::Response, ApiError> {
     let args = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    if SLOW.contains(&cmd.as_str()) {
+        return Ok(keepalive::answer(slow(app, cmd, args)).await);
+    }
     let field = |k: &str| args.get(k).cloned().unwrap_or(Value::Null);
     let text = |k: &str| field(k).as_str().map(str::to_string);
     let ok = |v: Value| Ok(Json(v).into_response());
     match cmd.as_str() {
-        "rekit" => {
+        "job_start" => {
+            // A long run the page follows with job_log: no request stays open while it works.
             let a: Vec<String> = serde_json::from_value(field("args")).map_err(|_| "args must be a list of strings")?;
-            if a.first().is_some_and(|c| jobs::LONG.contains(&c.as_str())) {
-                // A job: if this request goes away, it keeps running (see the Runs list).
-                let cell = jobs::start_command(&app, a)?;
-                return ok(json!(jobs::wait(&cell).await));
+            if !jobs::is_long(&a) {
+                return Err(format!("'{}' isn't a long run", a.first().map(String::as_str).unwrap_or("")).into());
             }
-            ok(json!(run::run_once(&app, a).await?))
+            let cell = jobs::start_client(&app, &user.session, field("id").as_u64(), a)?;
+            ok(jobs::log(&cell, 0))
         }
         "rekit_stream" => {
             let a: Vec<String> = serde_json::from_value(field("args")).map_err(|_| "args must be a list of strings")?;
@@ -202,10 +209,6 @@ async fn invoke(
             let req: jobs::AutoRequest = serde_json::from_value(args.clone()).map_err(|e| format!("bad Automatic request: {e}"))?;
             let cell = jobs::start_automatic(&app, req)?;
             ok(jobs::log(&cell, 0))
-        }
-        "files_list" => {
-            let a = app.clone();
-            ok(json!(tokio::task::spawn_blocking(move || storage::list(&a)).await.map_err(|e| e.to_string())?))
         }
         "files_delete" => {
             storage::delete(&app, &text("path").unwrap_or_default())?;
@@ -233,21 +236,6 @@ async fn invoke(
             updates::request(&app, &text("action").unwrap_or_default())?;
             ok(json!(updates::status(&app)))
         }
-        "ai_explain" => {
-            let key = keys::get(&app).ok_or("No API key yet. Add one in Settings › AI.")?;
-            let context: ai_core::FnContext =
-                serde_json::from_value(field("context")).map_err(|e| format!("bad function context: {e}"))?;
-            let options: ai_core::AiOptions =
-                serde_json::from_value(field("options")).map_err(|e| format!("bad options: {e}"))?;
-            let e = ai_core::explain_with_key(&key, &context, &options).await?;
-            ok(json!(e))
-        }
-        "agent_scan" => {
-            let dir = jobs::agent_dir(&app, &text("dir").unwrap_or_default())?;
-            let effort = text("effort").unwrap_or_else(|| "medium".into());
-            let s = tokio::task::spawn_blocking(move || agent_core::scan(&dir, &effort)).await.map_err(|e| e.to_string())??;
-            ok(json!(s))
-        }
         "agent_start" => {
             let key = keys::get(&app).ok_or("No API key yet. Add one in Settings › AI.")?;
             let dir = jobs::agent_dir(&app, &text("dir").unwrap_or_default())?;
@@ -255,6 +243,44 @@ async fn invoke(
                 serde_json::from_value(field("options")).map_err(|e| format!("bad options: {e}"))?;
             let cell = jobs::start_agent(&app, key, dir, options)?;
             ok(jobs::log(&cell, 0))
+        }
+        _ => Err(ApiError(StatusCode::NOT_FOUND, format!("'{cmd}' is not something the web version can do"))),
+    }
+}
+
+/// The commands in SLOW. Each can run for minutes on a big file, so the answer
+/// goes through `keepalive`.
+async fn slow(app: Shared, cmd: String, args: Value) -> Result<Value, ApiError> {
+    let field = |k: &str| args.get(k).cloned().unwrap_or(Value::Null);
+    let text = |k: &str| field(k).as_str().map(str::to_string);
+    match cmd.as_str() {
+        "rekit" => {
+            let a: Vec<String> = serde_json::from_value(field("args")).map_err(|_| "args must be a list of strings")?;
+            if jobs::is_long(&a) {
+                // A job: if this request goes away, it keeps running (see the Runs list).
+                let cell = jobs::start_command(&app, a)?;
+                return Ok(json!(jobs::wait(&cell).await));
+            }
+            Ok(json!(run::run_once(&app, a).await?))
+        }
+        "files_list" => {
+            let a = app.clone();
+            Ok(json!(tokio::task::spawn_blocking(move || storage::list(&a)).await.map_err(|e| e.to_string())?))
+        }
+        "ai_explain" => {
+            let key = keys::get(&app).ok_or("No API key yet. Add one in Settings › AI.")?;
+            let context: ai_core::FnContext =
+                serde_json::from_value(field("context")).map_err(|e| format!("bad function context: {e}"))?;
+            let options: ai_core::AiOptions =
+                serde_json::from_value(field("options")).map_err(|e| format!("bad options: {e}"))?;
+            let e = ai_core::explain_with_key(&key, &context, &options).await?;
+            Ok(json!(e))
+        }
+        "agent_scan" => {
+            let dir = jobs::agent_dir(&app, &text("dir").unwrap_or_default())?;
+            let effort = text("effort").unwrap_or_else(|| "medium".into());
+            let s = tokio::task::spawn_blocking(move || agent_core::scan(&dir, &effort)).await.map_err(|e| e.to_string())??;
+            Ok(json!(s))
         }
         _ => Err(ApiError(StatusCode::NOT_FOUND, format!("'{cmd}' is not something the web version can do"))),
     }

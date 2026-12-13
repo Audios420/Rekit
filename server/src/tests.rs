@@ -265,6 +265,10 @@ case "$1" in
       *) echo '{"ok":true,"archive":false}' ;;
     esac ;;
   decompile) for i in 1 2 3 4 5 6 7 8; do echo "step $i" >&2; sleep 0.25; done; echo '{"ok":true}' ;;
+  recover) case "$*" in
+      *--detect*) echo '{"kind":"android"}' ;;
+      *) for i in 1 2 3; do echo "recovering part $i" >&2; sleep 0.3; done; echo "{\"dir\":\"$2-source\"}" ;;
+    esac ;;
   *) echo '{}' ;;
 esac
 "#,
@@ -589,4 +593,117 @@ async fn ai_runs_on_the_server() {
     assert_eq!(outcome["summary"], "Nothing to clean: it's one line.");
     assert!(std::fs::read_to_string(Path::new(out).join("AI_REPORT.md")).unwrap().contains("Nothing to clean"));
     let _ = std::fs::remove_dir_all(d);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recover_answers_at_once_and_runs_as_a_job() {
+    let d = tmpdir("jobstart");
+    let a = app_with(&d, fake_rekit(&d));
+    let tok = sign_in(&a).await;
+    let f = a.cfg.data.join("files/x/game.apk");
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    std::fs::write(&f, b"PK").unwrap();
+    let fp = f.display().to_string();
+
+    // Starting it answers right away (no request waits for the whole run)...
+    let t0 = std::time::Instant::now();
+    let r = invoke_json(&a, &tok, "job_start", json!({ "id": 3, "args": ["recover", fp, "--json"] })).await;
+    assert!(t0.elapsed() < std::time::Duration::from_millis(500), "{:?}", t0.elapsed());
+    assert_eq!(r["job"]["state"], "running", "{r}");
+    assert_eq!(r["job"]["label"], "Recovering source from game.apk");
+    let id = r["job"]["id"].as_u64().unwrap();
+    // ...and the page follows it in short requests until it's done.
+    let mut next = 0;
+    let mut lines = vec![];
+    let mut result = Value::Null;
+    for _ in 0..50 {
+        let l = invoke_json(&a, &tok, "job_log", json!({ "id": id, "from": next })).await;
+        lines.extend(l["lines"].as_array().unwrap().iter().cloned());
+        next = l["next"].as_u64().unwrap();
+        if !l["result"].is_null() {
+            result = l["result"].clone();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let list = invoke_json(&a, &tok, "jobs_list", json!({})).await;
+    assert_eq!(list[0]["out"], format!("{fp}-source"), "{list}");
+
+    // The page's Cancel button finds it by the page's own id.
+    let r = invoke_json(&a, &tok, "job_start", json!({ "id": 4, "args": ["recover", fp, "--json"] })).await;
+    assert_eq!(invoke_json(&a, &tok, "rekit_cancel", json!({ "id": 4 })).await, json!(true), "{r}");
+
+    // Only long runs, and the same rules for paths and commands as any run.
+    for bad in [json!(["info", fp]), json!(["recover", fp, "--detect"]), json!(["recover", "/etc/passwd"])] {
+        let (s, _, b) = send(&a, req("POST", "/api/invoke/job_start", Some(&tok), true, Body::from(json!({ "args": bad }).to_string()))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {b}");
+    }
+    // Looking at the file first is quick, and not a job.
+    let n = invoke_json(&a, &tok, "jobs_list", json!({})).await.as_array().unwrap().len();
+    let det = invoke_json(&a, &tok, "rekit", json!({ "args": ["recover", fp, "--detect", "--json"] })).await;
+    assert_eq!(det["ok"], true, "{det}");
+    assert_eq!(invoke_json(&a, &tok, "jobs_list", json!({})).await.as_array().unwrap().len(), n);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[tokio::test]
+async fn slow_answers_keep_the_connection_alive() {
+
+    fn ms(n: u64) -> std::time::Duration {
+        std::time::Duration::from_millis(n)
+    }
+    // Quick: an ordinary answer, errors with their status.
+    let r = keepalive::answer_after(async { Ok(json!({ "a": 1 })) }, ms(500), ms(50)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(r.headers().get("x-rekit-slow").is_none());
+    let r = keepalive::answer_after(async { Err(ApiError(StatusCode::BAD_REQUEST, "no".into())) }, ms(500), ms(50)).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // Slow: headers at once, spaces while it works, then the JSON.
+    let r = keepalive::answer_after(
+        async {
+            tokio::time::sleep(ms(300)).await;
+            Ok(json!({ "ok": true }))
+        },
+        ms(50),
+        ms(60),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["x-rekit-slow"], "1");
+    let body = String::from_utf8(to_bytes(r.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+    assert!(body.starts_with("  "), "{body:?}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({ "ok": true }));
+
+    // A late failure can't change the status: it's marked in the JSON.
+    let r = keepalive::answer_after(
+        async {
+            tokio::time::sleep(ms(150)).await;
+            Err(ApiError(StatusCode::BAD_REQUEST, "it broke".into()))
+        },
+        ms(20),
+        ms(40),
+    )
+    .await;
+    let body = String::from_utf8(to_bytes(r.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({ "__rekit_error": "it broke" }));
+
+    // The page going away stops the work.
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+    let r = keepalive::answer_after(
+        async move {
+            tokio::time::sleep(ms(300)).await;
+            let _ = tx.send(());
+            Ok(Value::Null)
+        },
+        ms(20),
+        ms(40),
+    )
+    .await;
+    drop(r);
+    tokio::time::sleep(ms(400)).await;
+    assert!(matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)));
 }

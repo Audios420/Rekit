@@ -46,9 +46,11 @@
       const files = j.kind === 'automatic' && j.files?.length
         ? `<div class="web-files">${j.files.map((f) => `<span class="small"><span class="mono">${h(fileName(f.path))}</span> <span class="muted">${h(f.status)}${f.detail ? ` · ${h(f.detail)}` : ''}</span></span>`).join('')}</div>` : '';
       const canImprove = j.kind === 'command' && j.state === 'done' && j.out && /^(Exporting|Recovering)/.test(j.label);
+      const isRecover = j.kind === 'command' && /^Recovering/.test(j.label) && j.file;
       const actions = [
         `<button class="link" data-log="${j.id}">${openLogs.has(j.id) ? 'Hide log' : 'Log'}</button>`,
         j.kind === 'agent' ? `<button class="link" data-agent="${j.id}">${j.state === 'running' ? 'Show progress' : 'Show result'}</button>` : '',
+        isRecover && (j.state === 'running' || j.state === 'done') ? `<button class="link" data-recover="${j.id}">${j.state === 'running' ? 'Show progress' : 'Show result'}</button>` : '',
         canImprove ? `<button class="link" data-improve="${h(j.out)}">Improve with Claude…</button>` : '',
         j.state === 'running' ? `<button class="link" data-cancel="${j.id}">Cancel</button>` : '',
         j.kind === 'automatic' && j.state === 'running' ? `<button class="link" data-show="${j.id}">Show in Automatic</button>` : '',
@@ -70,6 +72,7 @@
     body.querySelectorAll('[data-openfile]').forEach((b) => { b.onclick = () => { runs.hidden = true; openMany([b.dataset.openfile]); }; });
     body.querySelectorAll('[data-show]').forEach((b) => { b.onclick = () => { runs.hidden = true; showAuto(+b.dataset.show); }; });
     body.querySelectorAll('[data-agent]').forEach((b) => { b.onclick = () => { runs.hidden = true; showAgent(+b.dataset.agent); }; });
+    body.querySelectorAll('[data-recover]').forEach((b) => { b.onclick = () => { runs.hidden = true; showRecover(+b.dataset.recover); }; });
     body.querySelectorAll('[data-improve]').forEach((b) => { b.onclick = () => { runs.hidden = true; openAgent(b.dataset.improve); }; });
   }
 
@@ -174,6 +177,36 @@
     act('automatic');
     renderAuto();
     if (A.running) followAuto(id);
+  }
+
+  // ---------------------------------------------------------- Recover, from Runs
+  // A Recover started earlier (maybe from another tab or before the phone
+  // slept): follow it if it's still going, then show what it wrote.
+  async function showRecover(id) {
+    let r;
+    try { r = await call('job_log', { id, from: 0 }); } catch (e) { toast(h(e)); return; }
+    if (R.running) { toast('A Recover is already showing here.'); return; }
+    R.file = r.job.file; R.out = r.job.out; R.det = null;
+    $('#recover').hidden = false;
+    $('#rec-kind').textContent = '…';
+    $('#rec-open').hidden = true; $('#rec-agent').hidden = true; $('#rec-where').hidden = true;
+    $('#rec-run').hidden = false; $('#rec-run').disabled = true;
+    $('#rec-foot').textContent = '';
+    let result = r.result;
+    if (!result) {
+      R.running = true;
+      $('#rec-body').innerHTML = `<div><span class="mono strong">${h(fileName(R.file))}</span></div><div class="more" id="rec-spin"><span class="spinner"></span>Recovering… It runs on the server: you can close this page and find it later in Runs.</div>`;
+      try { result = await W.followJob(id, null); } catch (e) { result = { ok: false, stdout: '', stderr: 'error: ' + e }; }
+      R.running = false;
+    }
+    if (!result.ok) {
+      $('#rec-body').innerHTML = `<div><span class="mono strong">${h(fileName(R.file))}</span></div><p class="bad small">${h(errorOf(result))}</p>`;
+      return;
+    }
+    let j = {}; try { j = JSON.parse(result.stdout); } catch { /* text output */ }
+    R.out = j.dir || R.out;
+    renderRecoverResult(j);
+    refreshRuns();
   }
 
   // ---------------------------------------------------------- Files
