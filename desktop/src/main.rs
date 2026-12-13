@@ -16,6 +16,7 @@ mod agent;
 mod agent_core;
 mod ai;
 mod ai_core;
+mod providers;
 
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -488,6 +489,11 @@ fn main() {
             ai::ai_key_status,
             ai::ai_set_key,
             ai::ai_clear_key,
+            ai::providers_get,
+            ai::providers_set,
+            ai::provider_set_key,
+            ai::provider_clear_key,
+            ai::provider_test,
             agent::agent_scan,
             agent::agent_start,
             agent::agent_cancel,

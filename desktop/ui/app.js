@@ -886,17 +886,17 @@ async function gatherContext(f) {
 async function explain() {
   const f = S.functions.find((x) => x.addr === S.sel);
   if (!f || X.busy) return;
-  let key;
-  try { key = await invoke('ai_key_status'); } catch { key = { source: 'none' }; }
-  if (key.source === 'none') {
-    toast('Explain needs your Anthropic API key first.', { label: 'Open Settings', run: () => act('settings') });
+  const agents = await loadAgents();
+  if (!agents.some(agentReady)) {
+    toast('Explain needs an AI agent first: an Anthropic API key, or another agent.', { label: 'Open Settings', run: () => act('settings') });
     return;
   }
+  const firstAgent = agents.find(agentReady);
   X.busy = true; X.sel = f.addr; X.result = null;
   updateExplainButton();
   $('#ex-title').textContent = `Explain ${f.name}`;
   $('#ex-conf').hidden = true;
-  $('#ex-body').innerHTML = loading(`Asking ${modelLabel(settings.aiModel)}… this usually takes 10 to 60 seconds.`);
+  $('#ex-body').innerHTML = loading(`Asking ${esc(firstAgent.name)}… this usually takes 10 to 60 seconds.`);
   $('#ex-foot').textContent = '';
   $('#ex-apply').disabled = true;
   $('#explain').hidden = false;
@@ -904,7 +904,7 @@ async function explain() {
   busy(+1, 'Asking Claude');
   try {
     const context = await gatherContext(f);
-    const r = await invoke('ai_explain', { context, options: { model: settings.aiModel, effort: settings.aiEffort } });
+    const r = await invoke('ai_explain', { context, options: { model: firstAgent.model, effort: settings.aiEffort } });
     const secs = ((performance.now() - t0) / 1000).toFixed(0);
     log(['explain', f.name], true, `ok, ${secs} s, ${r.input_tokens + r.output_tokens} tokens`);
     if (X.sel !== f.addr) return;
@@ -952,7 +952,8 @@ function renderExplain(f, r, secs) {
       if (l) el.textContent = `${el.dataset.line}  ${l.text}`;
     });
   });
-  $('#ex-foot').textContent = `${modelLabel(r.model)} · ${secs} s · ${r.input_tokens.toLocaleString()} in / ${r.output_tokens.toLocaleString()} out tokens`;
+  $('#ex-foot').textContent = `${r.provider ? `${r.provider} · ` : ''}${modelLabel(r.model)} · ${secs} s · ${r.input_tokens.toLocaleString()} in / ${r.output_tokens.toLocaleString()} out tokens${r.skipped?.length ? ` · after ${r.skipped.length} agent${r.skipped.length > 1 ? 's' : ''} didn't answer` : ''}`;
+  $('#ex-foot').title = (r.skipped || []).join('\n');
   const sync = () => { $('#ex-apply').disabled = !$$('[data-pick]').some((c) => c.checked); };
   $$('[data-pick]').forEach((c) => { c.onchange = sync; });
   sync();
@@ -1148,15 +1149,23 @@ function renderRecoverResult(j) {
 // tools: read, search, edit, rename everywhere, run the build check. It works
 // on a copy, shows a cost estimate before it starts, and stops before it could
 // pass the spend cap. The web version runs it on the server as a job (Runs).
-const G = { dir: null, scan: null, err: '', scanning: false, mode: 'cleanup', model: null, effort: null, cap: null, focus: '',
-  running: false, id: null, lines: [], usage: null, result: null };
+const G = { dir: null, scan: null, err: '', scanning: false, mode: 'cleanup', model: null, start: '', agents: [], effort: null, cap: null, focus: '',
+  running: false, id: null, lines: [], usage: null, result: null, resume: false };
 const money = (x) => (x == null || isNaN(x) ? '–' : x > 0 && x < 0.01 ? '<$0.01' : `$${x.toFixed(2)}`);
 const kTokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n || 0));
 const AG_MODES = {
   cleanup: ['Clean up', 'Rename functions and variables across the whole project, add comments, and make decompiled code read like source.'],
   build: ['Make it build', 'Fix compile errors in the source, run the build check again, and repeat until it builds or only unfixable errors are left.'],
 };
-const AG_STOP = { done: ['Finished', 'ok'], cap: ['Stopped at the spend cap', 'warn'], cancelled: ['Stopped', 'warn'], turns: ['Stopped at the step limit', 'warn'], refusal: ['Claude declined', 'bad'], error: ['Error', 'bad'] };
+const AG_STOP = { done: ['Finished', 'ok'], cap: ['Stopped at the spend cap', 'warn'], cancelled: ['Stopped', 'warn'], turns: ['Stopped at the step limit', 'warn'], refusal: ['The agent declined', 'bad'], error: ['Error', 'bad'], exhausted: ['Every agent ran out', 'warn'] };
+
+// The agents in Settings › AI, in order (no keys: has_key and key_hint only).
+async function loadAgents() {
+  try { G.agents = await invoke('providers_get'); } catch { G.agents = []; }
+  return G.agents;
+}
+const agentReady = (a) => a.enabled && (a.has_key || a.local || (a.kind === 'openai' && !!a.base_url));
+const agentName = (id) => G.agents.find((a) => a.id === id)?.name || id;
 
 if (T?.event?.listen) {
   T.event.listen('agent-event', (ev) => {
@@ -1171,7 +1180,12 @@ function openAgent(dir, mode) {
   $('#agent').hidden = false;
   if (G.running) { renderAgent(); return; }
   G.result = null; G.lines = []; G.usage = null;
-  G.model = settings.aiModel; G.effort = settings.agentEffort || 'medium'; G.cap = +settings.agentCap || 10;
+  G.effort = settings.agentEffort || 'medium'; G.cap = +settings.agentCap || 10; G.resume = false;
+  loadAgents().then(() => {
+    const ready = G.agents.filter(agentReady);
+    if (!ready.some((a) => a.id === G.start)) G.start = ready[0]?.id || G.agents[0]?.id || '';
+    if (!G.running && !G.result) renderAgent();
+  });
   if (mode) G.mode = mode;
   if (dir) setAgentDir(dir);
   else if (!G.dir) renderAgent();
@@ -1194,7 +1208,7 @@ async function chooseAgentDir() {
   if (dir) setAgentDir(dir);
 }
 
-const agentEstimate = (mode = G.mode, model = G.model) => G.scan?.estimates.find((e) => e.mode === mode && e.model === model);
+const agentEstimate = (mode = G.mode, start = G.start) => G.scan?.estimates.find((e) => e.mode === mode && e.provider === start);
 
 function agentSetupHtml() {
   const s = G.scan;
@@ -1207,26 +1221,30 @@ function agentSetupHtml() {
     return `<label class="ag-mode ${G.mode === k ? 'on' : ''} ${off ? 'off' : ''}"><input type="radio" name="ag-mode" value="${k}" ${G.mode === k ? 'checked' : ''} ${off ? 'disabled' : ''}><span><b>${label}</b><span class="small muted">${hint}</span>${off ? '<span class="small warn"> Needs a build check for this project (see above).</span>' : ''}</span></label>`;
   }).join('');
   const opt = (v, l, cur) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${l}</option>`;
-  const models = [['claude-opus-5-5', 'Claude Opus 5.5 (recommended)'], ['claude-sonnet-5-5', 'Claude Sonnet 5.5 (cheaper)'], ['claude-haiku-5-5', 'Claude Haiku 5.5 (cheapest)'], ['claude-fable-5-2', 'Claude Fable 5.2 (most capable, priciest)']];
-  if (!models.some(([m]) => m === G.model)) models.push([G.model, G.model]);
+  const ready = G.agents.filter(agentReady);
+  const agentOpts = ready.length ? ready.map((a) => opt(a.id, `${esc(a.name)} (${esc(modelLabel(a.model))})`, G.start)).join('') : '<option value="">No agent ready: add one in Settings › AI</option>';
   const controls = `<div class="row2">
-    <label class="field grow">Model<select id="ag-model" class="select">${models.map(([m, l]) => opt(m, l, G.model)).join('')}</select></label>
+    <label class="field grow">Start with<select id="ag-model" class="select">${agentOpts}</select></label>
     <label class="field grow">Effort<select id="ag-effort" class="select">${[['low', 'Low: cheapest'], ['medium', 'Medium (recommended)'], ['high', 'High: more thorough'], ['xhigh', 'Extra high']].map(([v, l]) => opt(v, l, G.effort)).join('')}</select></label>
     <label class="field">Spend cap ($)<input id="ag-cap" class="mono cap-input" type="number" min="0.5" max="1000" step="0.5" value="${G.cap}"></label></div>`;
   let est = '';
   if (s) {
     const e = agentEstimate();
-    const rows = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'].map((m) => agentEstimate(G.mode, m)).filter(Boolean)
-      .map((x) => `<tr class="${x.model === G.model ? 'on' : ''}" data-ag-model="${x.model}"><td>${esc(x.label)}</td><td class="n">${money(x.low)} – ${money(x.high)}</td><td class="n muted">about ${money(x.typical)}</td></tr>`).join('');
+    const rows = ready.map((a) => agentEstimate(G.mode, a.id)).filter(Boolean)
+      .map((x) => `<tr class="${x.provider === G.start ? 'on' : ''}" data-ag-model="${esc(x.provider)}"><td>${esc(x.label)}</td><td class="n">${x.price_guess ? 'price unknown' : `${money(x.low)} – ${money(x.high)}`}</td><td class="n muted">${x.price_guess ? '' : `about ${money(x.typical)}`}</td></tr>`).join('');
+    const later = ready.filter((a) => a.id !== G.start);
+    const handoffNote = later.length ? `<span class="small muted">If ${esc(agentName(G.start))} runs out, rekit pauses, saves HANDOFF.md and hands off to ${later.map((a) => esc(a.name)).join(', then ')}. Each stops at its own cap, if it has one; the run stops at ${money(G.cap)} in all.</span>`
+      : '<span class="small muted">Add more agents in Settings › AI and rekit hands off to the next one when one runs out.</span>';
     const capNote = e && e.high > G.cap ? `<span class="small warn">Your ${money(G.cap)} cap may stop the run before Claude finishes. Raise the cap, or pick a cheaper model or lower effort.</span>`
       : e ? `<span class="small muted">The run stops before it could pass your ${money(G.cap)} cap, whatever happens.</span>` : '';
     est = `<div class="ag-est">
-      ${e ? `<span class="big">Estimated cost: ${money(e.low)} – ${money(e.high)}</span><span class="small muted">Likely about ${money(e.typical)} with ${esc(e.label)} at ${esc(G.effort)} effort: Claude reads about ${kTokens(e.read_tokens)} tokens of source over roughly ${e.turns} steps.</span>`
-        : '<span class="big">No estimate for this model</span><span class="small muted">rekit doesn\'t know its price. The spend cap still applies, priced like Opus 5.5.</span>'}
-      ${capNote}
+      ${e && !e.price_guess ? `<span class="big">Estimated cost: ${money(e.low)} – ${money(e.high)}</span><span class="small muted">Likely about ${money(e.typical)} with ${esc(e.label)} at ${esc(G.effort)} effort: it reads about ${kTokens(e.read_tokens)} tokens of source over roughly ${e.turns} steps.</span>`
+        : `<span class="big">No estimate for this agent</span><span class="small muted">rekit doesn't know its price. Set its price per million tokens in Settings › AI, or the spend cap can't hold it (its spend counts as $0).</span>`}
+      ${e && !e.price_guess ? capNote : ''}
+      ${handoffNote}
       ${s.large ? '<span class="small warn">This project is large: Claude will focus on the program\'s own, most important code rather than read everything.</span>' : ''}
       <table>${rows}</table>
-      <span class="small muted">Estimated from the size of the source. Real cost depends on how messy the code is and, for Make it build, how many errors there are. Prices are Anthropic's list prices per token.</span></div>`;
+      <span class="small muted">Estimated from the size of the source. Real cost depends on how messy the code is and, for Make it build, how many errors there are. Prices are Anthropic's list prices for Claude models, or the prices you set for an agent in Settings › AI.</span></div>`;
   }
   const copyName = G.dir ? `${baseName(G.dir.replace(/[\\/]$/, ''))}-ai-${G.mode === 'build' ? 'build' : 'cleanup'}` : 'a copy';
   return `<div class="ag-folder"><span class="mono" title="${esc(G.dir || '')}">${esc(G.dir || 'No folder chosen yet')}</span><button class="secondary" id="ag-choose">${G.dir ? 'Change…' : 'Choose folder…'}</button></div>
@@ -1235,18 +1253,19 @@ function agentSetupHtml() {
     ${controls}
     ${est}
     <label class="field">Anything Claude should know (optional)<textarea class="ag-focus" id="ag-focus" rows="2" placeholder="For example: it's a 2D platformer I wrote in 2009; the level loader is the part I care about most.">${esc(G.focus)}</textarea></label>
-    <p class="muted small">Sends the source code in this folder to Anthropic, using your API key. Claude works on a copy (<span class="mono">${esc(copyName)}</span>, next to the folder); the folder itself isn't changed. Claude can't run commands, only rekit's build check.</p>`;
+    <p class="muted small">Sends the source code in this folder to the agent working at the time, using its key. It works on a copy (<span class="mono">${esc(copyName)}</span>, next to the folder); the folder itself isn't changed. Claude can't run commands, only rekit's build check.</p>`;
 }
 
 function agentMeterHtml() {
   const u = G.usage || { cost_usd: 0, cap_usd: G.cap };
   const cap = u.cap_usd || G.cap;
   const pct = Math.min(100, (100 * (u.cost_usd || 0)) / cap);
+  const by = (u.by_provider || []).length > 1 ? `<div class="ag-stats">${u.by_provider.map((p) => `<span class="chip ${p.state === 'working' ? 'chip-blue' : ''}" title="${esc(p.note || '')}">${esc(p.name)}: ${p.price_known ? money(p.cost_usd) : `${p.requests} req.`}${p.cap_usd ? ` of ${money(p.cap_usd)}` : ''}${p.state === 'done' ? ' · handed off' : p.state === 'waiting' ? ' · next' : ''}</span>`).join('')}</div>` : '';
   return `<div class="ag-meter ${pct >= 75 ? 'hot' : ''}"><span style="width:${pct.toFixed(1)}%"></span></div>
-    <span class="small"><b>${money(u.cost_usd)}</b> of ${money(cap)} · ${kTokens((u.input_tokens || 0) + (u.output_tokens || 0) + (u.cache_write_tokens || 0) + (u.cache_read_tokens || 0))} tokens (${kTokens(u.cache_read_tokens)} from cache) · ${u.requests || 0} requests</span>`;
+    <span class="small"><b>${money(u.cost_usd)}</b> of ${money(cap)} · ${kTokens((u.input_tokens || 0) + (u.output_tokens || 0) + (u.cache_write_tokens || 0) + (u.cache_read_tokens || 0))} tokens (${kTokens(u.cache_read_tokens)} from cache) · ${u.requests || 0} requests${u.active ? ` · now: ${esc(u.active)}` : ''}</span>${by}`;
 }
 
-const agentLineHtml = (t) => `<div class="${/^(Error|error)/.test(t) ? 'e' : /^Claude: /.test(t) ? 'c' : ''}">${esc(t)}</div>`;
+const agentLineHtml = (t) => `<div class="${/^(Error|error)/.test(t) ? 'e' : /^Claude: /.test(t) ? 'c' : /^(Paused|Handing off)/.test(t) ? 'h' : ''}">${esc(t)}</div>`;
 
 function renderAgent() {
   const head = $('#ag-state');
@@ -1254,7 +1273,7 @@ function renderAgent() {
   $('#ag-open').hidden = true;
   if (G.running) {
     head.hidden = false; head.innerHTML = '<span class="spinner tiny"></span> running';
-    $('#ag-body').innerHTML = `<div><span class="mono strong">${esc(baseName(G.dir))}</span> <span class="muted small">· ${AG_MODES[G.mode][0]} with ${esc(modelLabel(G.model))}</span></div>
+    $('#ag-body').innerHTML = `<div><span class="mono strong">${esc(baseName(G.dir))}</span> <span class="muted small">· ${G.resume ? 'Resuming' : AG_MODES[G.mode][0]} with ${esc(G.usage?.active || agentName(G.start))}</span></div>
       <div id="ag-meter">${agentMeterHtml()}</div>
       <div class="ag-log" id="ag-log" role="log">${G.lines.map(agentLineHtml).join('')}</div>`;
     const box = $('#ag-log'); box.scrollTop = box.scrollHeight;
@@ -1279,11 +1298,13 @@ function renderAgent() {
     $('#ag-body').innerHTML = `<div><span class="mono strong">${esc(baseName(G.dir || ''))}</span> <span class="small ${cls}">· ${esc(label)}</span></div>
       <div class="ag-stats">${stats}</div>
       ${r.error ? `<p class="bad small">${esc(r.error)}</p>` : ''}
-      ${r.summary ? `<h2 class="label">CLAUDE'S SUMMARY</h2><div class="ag-summary">${esc(r.summary)}</div>` : ''}
+      ${(r.handoffs || []).length ? `<h2 class="label">HANDOFFS</h2><ul class="small ag-handoffs">${r.handoffs.map((h) => `<li>${esc(h)}</li>`).join('')}</ul>` : ''}
+      ${r.summary ? `<h2 class="label">SUMMARY</h2><div class="ag-summary">${esc(r.summary)}</div>` : ''}
+      ${r.can_resume ? '<p class="small muted">HANDOFF.md in the copy says what\'s done and what\'s left. Resume carries on from there in the same folder, with the agents as they are in Settings › AI now (add one, or wait for a limit to reset, first).</p>' : ''}
       ${r.dir ? `<p class="small muted">The improved copy is in <span class="mono">${esc(r.dir)}</span>. AI_REPORT.md there lists every rename and changed file.</p>` : ''}
       ${G.lines.length ? `<details><summary class="small muted">What Claude did (${G.lines.length} steps)</summary><div class="ag-log">${G.lines.map(agentLineHtml).join('')}</div></details>` : ''}`;
     $('#ag-open').hidden = !r.dir;
-    run.disabled = false; run.textContent = 'New run';
+    run.disabled = false; run.textContent = r.can_resume ? 'Resume' : 'New run';
     $('#ag-foot').textContent = '';
     return;
   }
@@ -1293,8 +1314,8 @@ function renderAgent() {
   $('#ag-foot').textContent = '';
   $('#ag-choose').onclick = chooseAgentDir;
   $$('[name="ag-mode"]').forEach((r) => { r.onchange = () => { G.focus = $('#ag-focus').value; G.mode = r.value; renderAgent(); }; });
-  $$('[data-ag-model]').forEach((tr) => { tr.onclick = () => { G.focus = $('#ag-focus').value; G.model = tr.dataset.agModel; renderAgent(); }; });
-  $('#ag-model').onchange = (e) => { G.focus = $('#ag-focus').value; G.model = e.target.value; renderAgent(); };
+  $$('[data-ag-model]').forEach((tr) => { tr.onclick = () => { G.focus = $('#ag-focus').value; G.start = tr.dataset.agModel; renderAgent(); }; });
+  $('#ag-model').onchange = (e) => { G.focus = $('#ag-focus').value; G.start = e.target.value; renderAgent(); };
   $('#ag-effort').onchange = (e) => { G.focus = $('#ag-focus').value; G.effort = e.target.value; if (G.dir) setAgentDir(G.dir); else renderAgent(); };
   $('#ag-cap').onchange = (e) => { G.focus = $('#ag-focus').value; G.cap = Math.min(1000, Math.max(0.5, +e.target.value || 10)); renderAgent(); };
 }
@@ -1318,17 +1339,23 @@ function agentUsage(u) {
 
 async function startAgent() {
   if (G.running) { stopAgent(); return; }
-  if (G.result) { G.result = null; G.lines = []; G.usage = null; setAgentDir(G.dir); return; }
-  if (!G.dir || !G.scan) return;
-  let key;
-  try { key = await invoke('ai_key_status'); } catch { key = { source: 'none' }; }
-  if (key.source === 'none') { toast('Claude needs your Anthropic API key first.', { label: 'Open Settings', run: () => act('settings') }); return; }
-  G.focus = $('#ag-focus')?.value || '';
-  G.cap = Math.min(1000, Math.max(0.5, +($('#ag-cap')?.value) || G.cap || 10));
-  const options = { mode: G.mode, model: G.model, effort: G.effort, cap_usd: G.cap, focus: G.focus };
+  let resumeDir = null;
+  if (G.result) {
+    if (!G.result.can_resume || !G.result.dir) { G.result = null; G.lines = []; G.usage = null; G.resume = false; setAgentDir(G.dir); return; }
+    resumeDir = G.result.dir;
+  } else if (!G.dir || !G.scan) return;
+  await loadAgents();
+  if (!G.agents.some(agentReady)) { toast('Add an AI agent first: an Anthropic API key, or another agent.', { label: 'Open Settings', run: () => act('settings') }); return; }
+  if (!resumeDir) {
+    G.focus = $('#ag-focus')?.value || '';
+    G.cap = Math.min(1000, Math.max(0.5, +($('#ag-cap')?.value) || G.cap || 10));
+  }
+  G.resume = !!resumeDir;
+  if (resumeDir) G.dir = resumeDir;
+  const options = { mode: resumeDir ? '' : G.mode, effort: G.effort, cap_usd: G.cap, focus: resumeDir ? '' : G.focus, start: resumeDir ? '' : G.start, resume: !!resumeDir };
   G.running = true; G.lines = []; G.usage = { cost_usd: 0, cap_usd: G.cap }; G.result = null;
   renderAgent();
-  busy(+1, `${AG_MODES[G.mode][0]} with Claude`);
+  busy(+1, `${G.resume ? 'Resuming' : AG_MODES[G.mode][0]} with ${agentName(G.start)}`);
   const args = ['claude', G.mode, G.dir];
   log(args, true, 'started');
   const t0 = performance.now();
@@ -1494,23 +1521,151 @@ function openSettings() {
   $('#set-ilspy').value = settings.ilspy || '';
   $('#set-engine').value = settings.engine || '';
   $('#set-found').textContent = tools ? `Using rekit at ${tools.rekit}. ${tools.engine ? 'Built-in decompiler ready.' : 'Built-in decompiler not found.'} ${tools.ghidra ? 'Ghidra found at ' + tools.ghidra + '.' : 'Ghidra not installed (optional).'} ${tools.ilspy ? 'ilspycmd at ' + tools.ilspy + '.' : ''}` : '';
-  $('#set-ai-model').value = settings.aiModel;
   $('#set-ai-effort').value = settings.aiEffort;
   $('#set-agent-cap').value = settings.agentCap ?? 10;
-  $('#set-key').value = '';
-  showKeyStatus();
+  openAgentSettings();
   fillUpdateSettings();
   $('#settings').hidden = false;
   $('#set-ghidra').focus();
 }
 
-async function showKeyStatus() {
-  let k = { source: 'none' };
-  try { k = await invoke('ai_key_status'); } catch { /* no credential store */ }
-  $('#set-key-status').textContent = k.source === 'saved' ? `A key ending in …${k.hint} is saved.`
-    : k.source === 'environment' ? `Using the key in ANTHROPIC_API_KEY (ending in …${k.hint}). Save one here to use it instead.`
-    : 'No key saved yet.';
-  $('#set-key-clear').disabled = k.source !== 'saved';
+// ------------------------------------------------------------ settings › AI › agents
+// The agents are saved by the Rust side (keys in the credential store, or on
+// the server); the page only ever sees whether each has a key and its last 4.
+const AGENT_PRESETS = {
+  claude: { name: 'Claude Sonnet 5.5', kind: 'anthropic', base_url: '', model: 'claude-sonnet-5-5' },
+  openai: { name: 'OpenAI', kind: 'openai', base_url: 'https://api.openai.com/v1', model: '' },
+  openrouter: { name: 'OpenRouter', kind: 'openai', base_url: 'https://openrouter.ai/api/v1', model: '' },
+  ollama: { name: 'Ollama (local)', kind: 'openai', base_url: 'http://localhost:11434/v1', model: '' },
+  lmstudio: { name: 'LM Studio (local)', kind: 'openai', base_url: 'http://localhost:1234/v1', model: '' },
+  custom: { name: 'My agent', kind: 'openai', base_url: 'https://', model: '' },
+};
+const SA = { list: [], status: {} };
+
+async function openAgentSettings() {
+  SA.list = (await loadAgents()).map((a) => ({ ...a }));
+  SA.status = {};
+  renderAgentSettings();
+}
+
+function readAgentRows() {
+  $$('#set-agents [data-agent]').forEach((row) => {
+    const a = SA.list[+row.dataset.agent];
+    if (!a) return;
+    row.querySelectorAll('[data-f]').forEach((el) => {
+      const f = el.dataset.f;
+      a[f] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? (+el.value || 0) : el.value.trim();
+    });
+  });
+}
+
+const agentsForSave = () => SA.list.map(({ id, name, kind, base_url, model, enabled, cap_usd, price_in, price_out }) => ({ id, name, kind, base_url, model, enabled, cap_usd, price_in, price_out }));
+
+async function saveAgents(quiet) {
+  readAgentRows();
+  const keep = SA.list;
+  const view = await invoke('providers_set', { list: agentsForSave() });
+  // Keep what's typed in rows the server doesn't know about yet (none, normally).
+  SA.list = view.map((v) => ({ ...v, _key: keep.find((k) => k.id === v.id)?._key }));
+  G.agents = view;
+  if (!quiet) renderAgentSettings();
+}
+
+function agentKeyNote(a) {
+  if (a.kind === 'openai' && a.local) return a.has_key ? `key …${esc(a.key_hint)} saved` : 'local: no key needed';
+  if (a.key_source === 'environment') return `using ANTHROPIC_API_KEY (…${esc(a.key_hint)})`;
+  return a.has_key ? `key …${esc(a.key_hint)} saved` : '<span class="warn">no key yet</span>';
+}
+
+function renderAgentSettings() {
+  const box = $('#set-agents');
+  if (!box) return;
+  const n = SA.list.length;
+  box.innerHTML = SA.list.map((a, i) => {
+    const st = SA.status[a.id] || '';
+    const isClaude = a.kind === 'anthropic';
+    return `<div class="agent-row ${a.enabled ? '' : 'off'}" data-agent="${i}">
+      <span class="agent-ord">${i + 1}</span>
+      <div class="agent-fields">
+        <div class="row2">
+          <input data-f="name" value="${esc(a.name)}" placeholder="Name" spellcheck="false" aria-label="Name">
+          <select data-f="kind" class="select" aria-label="Kind">
+            <option value="anthropic" ${isClaude ? 'selected' : ''}>Anthropic API</option>
+            <option value="openai" ${isClaude ? '' : 'selected'}>OpenAI-compatible</option>
+          </select>
+          <label class="check"><input type="checkbox" data-f="enabled" ${a.enabled ? 'checked' : ''}> On</label>
+        </div>
+        <div class="row2">
+          <input data-f="model" class="mono" value="${esc(a.model)}" placeholder="${isClaude ? 'claude-opus-5-5' : 'model name, as the service calls it'}" spellcheck="false" aria-label="Model" list="agent-models">
+          <input data-f="base_url" class="mono" value="${esc(a.base_url || '')}" placeholder="${isClaude ? "Anthropic's API (or a compatible gateway's address)" : 'https://…/v1'}" spellcheck="false" aria-label="Address">
+        </div>
+        <div class="row2 agent-money">
+          <label class="field">Own cap per run ($, 0 = none)<input data-f="cap_usd" class="mono" type="number" min="0" step="0.5" value="${a.cap_usd || 0}"></label>
+          <label class="field">Price in, $/M tokens${isClaude ? ' (blank: list price)' : ''}<input data-f="price_in" class="mono" type="number" min="0" step="0.01" value="${a.price_in || ''}"></label>
+          <label class="field">Price out, $/M tokens<input data-f="price_out" class="mono" type="number" min="0" step="0.01" value="${a.price_out || ''}"></label>
+        </div>
+        <div class="row2 agent-key">
+          <input type="password" data-key class="mono" placeholder="${a.has_key ? `API key (…${esc(a.key_hint || '')} saved; paste to replace)` : 'API key'}" autocomplete="off" spellcheck="false" aria-label="API key">
+          <button class="secondary" data-act-agent="key">Save key</button>
+          <button class="secondary" data-act-agent="clear" ${a.has_key && a.key_source !== 'environment' ? '' : 'disabled'}>Remove key</button>
+          <button class="secondary" data-act-agent="test">Test</button>
+        </div>
+        <span class="small muted agent-status">${agentKeyNote(a)}${st ? ` · ${st}` : ''}</span>
+      </div>
+      <div class="agent-move">
+        <button class="icon-btn" data-act-agent="up" ${i === 0 ? 'disabled' : ''} aria-label="Move up" title="Try earlier">↑</button>
+        <button class="icon-btn" data-act-agent="down" ${i === n - 1 ? 'disabled' : ''} aria-label="Move down" title="Try later">↓</button>
+        <button class="icon-btn" data-act-agent="del" ${n === 1 ? 'disabled' : ''} aria-label="Remove agent" title="Remove">✕</button>
+      </div>
+    </div>`;
+  }).join('') + `<datalist id="agent-models">${['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'].map((m) => `<option value="${m}">`).join('')}</datalist>`;
+  $$('#set-agents [data-act-agent]').forEach((b) => { b.onclick = () => agentAction(b); });
+  $$('#set-agents [data-f="kind"]').forEach((sel) => { sel.onchange = () => { readAgentRows(); renderAgentSettings(); }; });
+}
+
+async function agentAction(btn) {
+  const row = btn.closest('[data-agent]');
+  const i = +row.dataset.agent;
+  const what = btn.dataset.actAgent;
+  readAgentRows();
+  const a = SA.list[i];
+  const say = (t) => { SA.status[a.id] = t; renderAgentSettings(); };
+  try {
+    if (what === 'up' || what === 'down') {
+      const j = what === 'up' ? i - 1 : i + 1;
+      [SA.list[i], SA.list[j]] = [SA.list[j], SA.list[i]];
+      renderAgentSettings();
+    } else if (what === 'del') {
+      SA.list.splice(i, 1);
+      renderAgentSettings();
+    } else if (what === 'key') {
+      const key = row.querySelector('[data-key]').value;
+      await saveAgents(true);
+      SA.list = (await invoke('provider_set_key', { id: a.id, key })).map((v) => ({ ...v }));
+      G.agents = SA.list.map((v) => ({ ...v }));
+      say('key saved');
+    } else if (what === 'clear') {
+      SA.list = (await invoke('provider_clear_key', { id: a.id })).map((v) => ({ ...v }));
+      say('key removed');
+    } else if (what === 'test') {
+      await saveAgents(true);
+      say('<span class="spinner tiny"></span> asking…');
+      const r = await invoke('provider_test', { id: a.id });
+      say(`<span class="ok">answered in ${(r.ms / 1000).toFixed(1)} s</span>${r.model ? ` (${esc(r.model)})` : ''}`);
+    }
+  } catch (e) {
+    say(`<span class="bad">${esc(String(e?.message || e))}</span>`);
+  }
+}
+
+function addAgent() {
+  readAgentRows();
+  const p = AGENT_PRESETS[$('#set-agent-preset').value] || AGENT_PRESETS.custom;
+  let id;
+  do { id = `a${Math.random().toString(36).slice(2, 8)}`; } while (SA.list.some((a) => a.id === id));
+  SA.list.push({ id, ...p, enabled: true, cap_usd: 0, price_in: 0, price_out: 0, has_key: false, local: /localhost|127\.0\.0\.1/.test(p.base_url) });
+  renderAgentSettings();
+  $$('#set-agents [data-agent]').at(-1)?.querySelector('[data-f="model"]')?.focus();
 }
 
 // ------------------------------------------------------------ actions, menus, keys
@@ -1632,23 +1787,21 @@ function wire() {
   $('#auto-run').onclick = runAuto;
   $('#ai-explain').onclick = explain;
   $('#ex-apply').onclick = applyExplain;
-  $('#set-key-save').onclick = async () => {
-    try { await invoke('ai_set_key', { key: $('#set-key').value }); $('#set-key').value = ''; toast('API key saved in the credential store.'); } catch (e) { toast(esc(String(e))); }
-    showKeyStatus();
-  };
-  $('#set-key-clear').onclick = async () => {
-    try { await invoke('ai_clear_key'); toast('API key removed.'); } catch (e) { toast(esc(String(e))); }
-    showKeyStatus();
-  };
+  $('#set-agent-add').onclick = addAgent;
   $('#auto-open').onclick = () => A.dir && invoke('open_folder', { path: A.dir });
   $('#set-ghidra-browse').onclick = async () => { if (!T) return; const d = await T.dialog.open({ directory: true, title: 'Ghidra folder (the one holding support\\analyzeHeadless.bat)' }); if (d) $('#set-ghidra').value = d; };
   $('#set-ilspy-browse').onclick = async () => { if (!T) return; const p = await T.dialog.open({ title: 'ilspycmd.exe' }); if (p) $('#set-ilspy').value = p; };
   $('#set-save').onclick = async () => {
-    if ($('#set-key').value.trim()) {
-      try { await invoke('ai_set_key', { key: $('#set-key').value }); $('#set-key').value = ''; } catch (e) { toast(esc(String(e))); return; }
-    }
+    try {
+      await saveAgents(true);
+      // A key typed but not saved with its button: save it too.
+      for (const row of $$('#set-agents [data-agent]')) {
+        const k = row.querySelector('[data-key]').value.trim();
+        if (k) await invoke('provider_set_key', { id: SA.list[+row.dataset.agent].id, key: k });
+      }
+    } catch (e) { toast(`Agents: ${esc(String(e?.message || e))}`); return; }
     settings = { ghidra: $('#set-ghidra').value.trim(), ilspy: $('#set-ilspy').value.trim(), engine: $('#set-engine').value,
-      aiModel: $('#set-ai-model').value, aiEffort: $('#set-ai-effort').value, updates: $('#set-updates').checked,
+      aiModel: settings.aiModel, aiEffort: $('#set-ai-effort').value, updates: $('#set-updates').checked,
       agentEffort: settings.agentEffort || 'medium', agentCap: Math.min(1000, Math.max(0.5, +$('#set-agent-cap').value || 10)) };
     store.set('settings', settings);
     $('#settings').hidden = true;

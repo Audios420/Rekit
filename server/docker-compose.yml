@@ -17,6 +17,10 @@ services:
       REKIT_MAX_JOBS: ${REKIT_MAX_JOBS:-2}
       REKIT_KEEP_DAYS: ${REKIT_KEEP_DAYS:-30}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # The Claude connector (/mcp). The address is worked out from Caddy's headers;
+      # set REKIT_PUBLIC_URL only if that comes out wrong. REKIT_MCP=0 turns it off.
+      REKIT_PUBLIC_URL: ${REKIT_PUBLIC_URL:-}
+      REKIT_MCP: ${REKIT_MCP:-1}
       # Updates (update.sh, run by systemd on the server): the site reads the status
       # and can only drop a "check"/"update" request in the inbox. It never touches Docker.
       REKIT_UPDATES_DIR: /updates

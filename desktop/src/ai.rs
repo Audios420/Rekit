@@ -73,11 +73,120 @@ pub fn ai_clear_key() -> Result<(), String> {
     }
 }
 
-/// Ask Claude about one function. Runs off the UI thread (async command).
+// ------------------------------------------------------------ agents (Settings › AI › Agents)
+//
+// The list is a JSON file in the app's config folder; each agent's key is in
+// the credential store under "provider-key:<id>". The first, built-in agent
+// uses the key above, so a key saved before agents existed keeps working.
+
+use crate::providers::{self, Provider};
+use tauri::Manager;
+
+fn list_file(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("providers.json"))
+}
+
+fn provider_entry(id: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYRING_SERVICE, &format!("provider-key:{id}")).map_err(|e| format!("credential store: {e}"))
+}
+
+pub fn key_for(id: &str) -> Option<String> {
+    if id == providers::DEFAULT_ID {
+        return api_key();
+    }
+    provider_entry(id).ok()?.get_password().ok().filter(|k| !k.trim().is_empty())
+}
+
+pub fn provider_list(app: &tauri::AppHandle) -> Vec<Provider> {
+    list_file(app).map(|f| providers::load(&f)).unwrap_or_else(|_| providers::default_list())
+}
+
+/// The agents to use now, in order (and the ones left out, with why).
+pub fn chain(app: &tauri::AppHandle, start: &str) -> (Vec<providers::Ready>, Vec<String>) {
+    providers::chain(&provider_list(app), &key_for, start)
+}
+
+fn view(app: &tauri::AppHandle) -> serde_json::Value {
+    let st = ai_key_status();
+    let tail = |k: &str| k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>();
+    serde_json::Value::Array(
+        provider_list(app)
+            .into_iter()
+            .map(|p| {
+                let k = key_for(&p.id);
+                let mut v = serde_json::to_value(&p).unwrap_or_default();
+                v["has_key"] = serde_json::json!(k.is_some());
+                v["key_hint"] = serde_json::json!(k.as_deref().map(tail));
+                v["key_source"] = serde_json::json!(if p.id == providers::DEFAULT_ID { st.source } else if k.is_some() { "saved" } else { "none" });
+                v["local"] = serde_json::json!(providers::is_local(&p));
+                v
+            })
+            .collect(),
+    )
+}
+
 #[tauri::command]
-pub async fn ai_explain(context: FnContext, options: AiOptions) -> Result<Explanation, String> {
-    let key = api_key().ok_or("No API key yet. Add one in Settings › AI.")?;
-    crate::ai_core::explain_with_key(&key, &context, &options).await
+pub fn providers_get(app: tauri::AppHandle) -> serde_json::Value {
+    view(&app)
+}
+
+#[tauri::command]
+pub fn providers_set(app: tauri::AppHandle, list: Vec<Provider>) -> Result<serde_json::Value, String> {
+    let old = provider_list(&app);
+    let list = providers::validate(list)?;
+    providers::save(&list_file(&app)?, &list)?;
+    for p in old.iter().filter(|o| o.id != providers::DEFAULT_ID && !list.iter().any(|n| n.id == o.id)) {
+        if let Ok(e) = provider_entry(&p.id) {
+            let _ = e.delete_credential();
+        }
+    }
+    Ok(view(&app))
+}
+
+#[tauri::command]
+pub fn provider_set_key(app: tauri::AppHandle, id: String, key: String) -> Result<serde_json::Value, String> {
+    if id == providers::DEFAULT_ID {
+        ai_set_key(key)?;
+        return Ok(view(&app));
+    }
+    if !provider_list(&app).iter().any(|p| p.id == id) {
+        return Err("save the agent first, then its key".into());
+    }
+    let key = key.trim();
+    if key.is_empty() || key.len() > 400 || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("that doesn't look like an API key".into());
+    }
+    provider_entry(&id)?.set_password(key).map_err(|e| format!("could not save the key: {e}"))?;
+    Ok(view(&app))
+}
+
+#[tauri::command]
+pub fn provider_clear_key(app: tauri::AppHandle, id: String) -> Result<serde_json::Value, String> {
+    if id == providers::DEFAULT_ID {
+        ai_clear_key()?;
+    } else {
+        match provider_entry(&id)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(e) => return Err(format!("could not remove the key: {e}")),
+        }
+    }
+    Ok(view(&app))
+}
+
+#[tauri::command]
+pub async fn provider_test(app: tauri::AppHandle, id: String) -> Result<serde_json::Value, String> {
+    let (chain, skipped) = chain(&app, &id);
+    let r = chain.into_iter().find(|r| r.provider.id == id).ok_or_else(|| {
+        if skipped.is_empty() { "That agent is turned off.".to_string() } else { skipped.join("; ") }
+    })?;
+    providers::test(&r).await
+}
+
+/// Ask about one function, trying the agents in order. Runs off the UI thread (async command).
+#[tauri::command]
+pub async fn ai_explain(app: tauri::AppHandle, context: FnContext, options: AiOptions) -> Result<Explanation, String> {
+    let (chain, skipped) = chain(&app, "");
+    crate::ai_core::explain_chain(&chain, &skipped, &context, &options).await
 }
 
 #[cfg(test)]
@@ -121,7 +230,8 @@ mod tests {
         std::env::set_var("REKIT_ANTHROPIC_URL", format!("http://127.0.0.1:{port}/v1/messages"));
         std::env::set_var("ANTHROPIC_API_KEY", "sk-test-key");
         let opts = AiOptions { model: String::new(), effort: "high".into() };
-        let got = tauri::async_runtime::block_on(ai_explain(ctx(), opts));
+        let (chain, skipped) = providers::chain(&providers::default_list(), &key_for, "");
+        let got = tauri::async_runtime::block_on(crate::ai_core::explain_chain(&chain, &skipped, &ctx(), &opts));
         let request = server.join().unwrap().to_ascii_lowercase();
         if stored_key().is_none() {
             assert!(request.contains("x-api-key: sk-test-key"));

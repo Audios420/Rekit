@@ -18,11 +18,15 @@
 mod agent_core;
 #[path = "../../desktop/src/ai_core.rs"]
 mod ai_core;
+#[path = "../../desktop/src/providers.rs"]
+mod providers;
 mod auth;
 mod files;
 mod keys;
 mod jobs;
 mod keepalive;
+mod mcp;
+mod oauth;
 mod run;
 mod storage;
 mod updates;
@@ -51,11 +55,17 @@ pub struct Config {
     /// Take the visitor's address from X-Forwarded-For (set when behind Caddy).
     pub trust_proxy: bool,
     pub max_upload: u64,
+    /// The site's public address (REKIT_PUBLIC_URL), for the connector's OAuth metadata.
+    pub public_url: Option<String>,
+    /// The Claude connector (/mcp and its sign-in): on unless REKIT_MCP=0.
+    pub mcp: bool,
 }
 
 pub struct App {
     pub cfg: Config,
     pub sessions: auth::Sessions,
+    /// Connector sign-ins (oauth.rs).
+    pub oauth: oauth::OAuth,
     /// Long runs and Automatic runs (jobs.rs).
     pub tasks: jobs::Jobs,
     /// How many rekit runs at once (REKIT_MAX_JOBS).
@@ -121,12 +131,15 @@ async fn security_headers(req: axum::extract::Request, next: axum::middleware::N
     let set = |h: &mut HeaderMap, k: &'static str, v: &'static str| {
         h.insert(k, HeaderValue::from_static(v));
     };
-    set(
+    // Pages that set their own (the connector's approval page) keep it.
+    if !h.contains_key("content-security-policy") {
+        set(
         h,
         "content-security-policy",
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
          connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
-    );
+        );
+    }
     set(h, "x-content-type-options", "nosniff");
     set(h, "x-frame-options", "DENY");
     set(h, "referrer-policy", "no-referrer");
@@ -166,6 +179,7 @@ const SLOW: &[&str] = &["rekit", "ai_explain", "agent_scan", "files_list"];
 async fn invoke(
     State(app): State<Shared>,
     user: auth::SignedIn,
+    headers: HeaderMap,
     UrlPath(cmd): UrlPath<String>,
     body: Option<Json<Value>>,
 ) -> Result<axum::response::Response, ApiError> {
@@ -231,17 +245,48 @@ async fn invoke(
             keys::clear(&app)?;
             ok(Value::Null)
         }
+        "mcp_info" => ok(json!({
+            "enabled": app.cfg.mcp,
+            "url": format!("{}/mcp", oauth::base_url(&app, &headers)),
+            "public_url_set": app.cfg.public_url.is_some(),
+            "clients": app.oauth.clients(),
+        })),
+        "mcp_revoke" => {
+            app.oauth.revoke(&text("id").unwrap_or_default());
+            ok(json!(app.oauth.clients()))
+        }
         "update_status" => ok(updates::status(&app)),
         "update_request" => {
             updates::request(&app, &text("action").unwrap_or_default())?;
             ok(json!(updates::status(&app)))
         }
+        "providers_get" => ok(keys::providers_view(&app)),
+        "providers_set" => {
+            let list: Vec<providers::Provider> =
+                serde_json::from_value(field("list")).map_err(|e| format!("bad agent list: {e}"))?;
+            keys::set_providers(&app, list)?;
+            ok(keys::providers_view(&app))
+        }
+        "provider_set_key" => {
+            keys::set_key_for(&app, &text("id").unwrap_or_default(), &text("key").unwrap_or_default())?;
+            ok(keys::providers_view(&app))
+        }
+        "provider_clear_key" => {
+            keys::clear_key_for(&app, &text("id").unwrap_or_default())?;
+            ok(keys::providers_view(&app))
+        }
+        "provider_test" => {
+            let id = text("id").unwrap_or_default();
+            let (chain, skipped) = keys::chain(&app, &id);
+            let r = chain.into_iter().find(|r| r.provider.id == id).ok_or_else(|| skipped.join("; ").to_string())
+                .map_err(|e| if e.is_empty() { "That agent is turned off.".to_string() } else { e })?;
+            ok(json!(providers::test(&r).await?))
+        }
         "agent_start" => {
-            let key = keys::get(&app).ok_or("No API key yet. Add one in Settings › AI.")?;
             let dir = jobs::agent_dir(&app, &text("dir").unwrap_or_default())?;
             let options: agent_core::AgentOptions =
                 serde_json::from_value(field("options")).map_err(|e| format!("bad options: {e}"))?;
-            let cell = jobs::start_agent(&app, key, dir, options)?;
+            let cell = jobs::start_agent(&app, dir, options)?;
             ok(jobs::log(&cell, 0))
         }
         _ => Err(ApiError(StatusCode::NOT_FOUND, format!("'{cmd}' is not something the web version can do"))),
@@ -268,18 +313,26 @@ async fn slow(app: Shared, cmd: String, args: Value) -> Result<Value, ApiError> 
             Ok(json!(tokio::task::spawn_blocking(move || storage::list(&a)).await.map_err(|e| e.to_string())?))
         }
         "ai_explain" => {
-            let key = keys::get(&app).ok_or("No API key yet. Add one in Settings › AI.")?;
             let context: ai_core::FnContext =
                 serde_json::from_value(field("context")).map_err(|e| format!("bad function context: {e}"))?;
             let options: ai_core::AiOptions =
                 serde_json::from_value(field("options")).map_err(|e| format!("bad options: {e}"))?;
-            let e = ai_core::explain_with_key(&key, &context, &options).await?;
+            let (chain, skipped) = keys::chain(&app, "");
+            let e = ai_core::explain_chain(&chain, &skipped, &context, &options).await?;
             Ok(json!(e))
         }
         "agent_scan" => {
             let dir = jobs::agent_dir(&app, &text("dir").unwrap_or_default())?;
             let effort = text("effort").unwrap_or_else(|| "medium".into());
-            let s = tokio::task::spawn_blocking(move || agent_core::scan(&dir, &effort)).await.map_err(|e| e.to_string())??;
+            let list = keys::providers(&app);
+            let s = tokio::task::spawn_blocking(move || {
+                agent_core::scan(&dir, &effort).map(|mut s| {
+                    agent_core::add_provider_estimates(&mut s, &list, &effort);
+                    s
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())??;
             Ok(json!(s))
         }
         _ => Err(ApiError(StatusCode::NOT_FOUND, format!("'{cmd}' is not something the web version can do"))),
@@ -334,6 +387,9 @@ Settings (environment variables):
   REKIT_INSECURE_COOKIE=1  allow sign-in over plain http (testing only)
   REKIT_NO_AUTH=1       no password; only allowed on a 127.0.0.1 address
   ANTHROPIC_API_KEY     the key for Explain, Clean up and Make it build, if not saved in Settings
+  REKIT_PUBLIC_URL      the site's address, e.g. https://rekit.example.com (for the Claude connector)
+  REKIT_MCP=0           turn off the Claude connector (/mcp and its sign-in pages)
+  REKIT_MCP_REDIRECTS   extra OAuth redirect addresses to allow, comma-separated (Claude's are built in)
   REKIT_UPDATES_DIR     read-only folder with update.sh's status.json (Settings › Updates)
   REKIT_UPDATES_INBOX   folder where the site drops check/update requests for update.sh
 
@@ -382,6 +438,11 @@ fn config(bind: &SocketAddr) -> Result<Config, String> {
         secure_cookie: !env_flag("REKIT_INSECURE_COOKIE"),
         trust_proxy: env_flag("REKIT_TRUST_PROXY"),
         max_upload: mb.saturating_mul(1024 * 1024),
+        public_url: std::env::var("REKIT_PUBLIC_URL")
+            .ok()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| (u.starts_with("https://") || u.starts_with("http://")) && !u.contains(char::is_whitespace)),
+        mcp: !matches!(std::env::var("REKIT_MCP").as_deref(), Ok("0" | "false" | "no")),
     })
 }
 
@@ -397,6 +458,15 @@ pub fn router(app: Shared) -> Router {
         .route("/api/invoke/{cmd}", post(invoke))
         .route("/api/upload", post(files::upload))
         .route("/api/download", get(files::download))
+        // The Claude connector: MCP at /mcp, and the OAuth sign-in Claude uses for it.
+        .route("/mcp", post(mcp::post).get(mcp::other).delete(mcp::other))
+        .route("/.well-known/oauth-protected-resource", get(oauth::protected_resource))
+        .route("/.well-known/oauth-protected-resource/mcp", get(oauth::protected_resource))
+        .route("/.well-known/oauth-authorization-server", get(oauth::authorization_server))
+        .route("/oauth/register", post(oauth::register))
+        .route("/oauth/authorize", get(oauth::authorize_page).post(oauth::authorize_submit))
+        .route("/oauth/token", post(oauth::token))
+        .route("/oauth/revoke", post(oauth::revoke))
         // The window's own requests are small; uploads read their body as a stream.
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(axum::middleware::from_fn(security_headers))
@@ -436,9 +506,17 @@ async fn main() {
     }
     let data = cfg.data.clone();
     let sessions = auth::Sessions::load(&data, cfg.password.as_deref());
+    let oauth = oauth::OAuth::load(&data, cfg.password.as_deref());
+    if cfg.mcp {
+        match &cfg.public_url {
+            Some(u) => println!("  Claude connector: {u}/mcp"),
+            None => println!("  Claude connector: /mcp (set REKIT_PUBLIC_URL to the site's https address)"),
+        }
+    }
     let app = Arc::new(App {
         cfg,
         sessions,
+        oauth,
         tasks: jobs::Jobs::load(&data),
         jobs: Arc::new(tokio::sync::Semaphore::new(jobs)),
         index: web_index(),

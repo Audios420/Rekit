@@ -93,3 +93,10 @@ body.web .viewbar, body.web .log, body.web .statusbar { flex-shrink: 0; }
   body.web .toast { left: 8px; right: 8px; max-width: none; bottom: max(12px, env(safe-area-inset-bottom)); }
   body.web .web-upload { bottom: max(12px, env(safe-area-inset-bottom)); width: calc(100vw - 16px); max-width: none; }
 }
+
+/* Settings › Claude connector */
+#web-mcp-url { background: var(--field); border: 1px solid var(--line-2); border-radius: 6px; padding: 7px 9px; outline: none; }
+#web-mcp-copy { flex: 0 0 auto; }
+.web-mcp-client { align-items: center; margin-top: 4px; }
+.web-mcp-client > span { flex: 1; }
+.web-mcp-client button { flex: 0 0 auto; }

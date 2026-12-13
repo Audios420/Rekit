@@ -204,6 +204,11 @@ pub struct Explanation {
     pub input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    /// Which agent answered (Settings › AI › Agents), and the ones tried before it.
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub skipped: Vec<String>,
 }
 
 /// Turn the API's reply (any status) into an explanation or a plain error.
@@ -252,8 +257,10 @@ pub fn parse_response(status: u16, body: &str) -> Result<Explanation, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let mut e: Explanation =
-        serde_json::from_str(text.trim()).map_err(|_| "Claude's answer wasn't in the expected form. Try again.".to_string())?;
+    let parsed = serde_json::from_str::<Explanation>(text.trim())
+        .ok()
+        .or_else(|| crate::providers::json_in(&text).and_then(|v| serde_json::from_value(v).ok()));
+    let mut e: Explanation = parsed.ok_or_else(|| "The answer wasn't in the expected form. Try again.".to_string())?;
     e.model = v["model"].as_str().unwrap_or("").to_string();
     e.input_tokens = v["usage"]["input_tokens"].as_u64().unwrap_or(0);
     e.output_tokens = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
@@ -290,31 +297,45 @@ pub fn api_url() -> String {
     std::env::var("REKIT_ANTHROPIC_URL").unwrap_or_else(|_| API_URL.to_string())
 }
 
-/// Ask Claude about one function with `key`.
-pub async fn explain_with_key(key: &str, context: &FnContext, options: &AiOptions) -> Result<Explanation, String> {
-    let body = request_body(context, options);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let resp = client
-        .post(api_url())
-        .header("x-api-key", key)
-        .header("anthropic-version", API_VERSION)
-        .header("anthropic-beta", FALLBACK_BETA)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "No answer after 5 minutes. Try again, or a lower effort level.".to_string()
-            } else {
-                format!("Couldn't reach Anthropic's API. Check your internet connection. ({e})")
+/// Ask each agent in turn until one answers (Settings › AI › Agents).
+pub async fn explain_chain(chain: &[crate::providers::Ready], skipped: &[String], context: &FnContext, options: &AiOptions) -> Result<Explanation, String> {
+    if chain.is_empty() {
+        let why = if skipped.is_empty() { String::new() } else { format!(" ({})", skipped.join("; ")) };
+        return Err(format!("No AI agent is ready. Add an API key or an agent in Settings › AI.{why}"));
+    }
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(300)).build().map_err(|e| e.to_string())?;
+    let mut tried: Vec<String> = skipped.to_vec();
+    for r in chain {
+        let mut body = request_body(context, &AiOptions { model: r.provider.model.clone(), effort: options.effort.clone() });
+        let mut answer = crate::providers::send(&client, r, &body).await;
+        // Some OpenAI-compatible servers don't do structured output: ask for JSON in words instead.
+        if r.provider.kind == "openai" && matches!(answer, Err((400 | 422, _, _))) {
+            if let Some(o) = body["output_config"].as_object_mut() {
+                o.remove("format");
             }
-        })?;
-    let status = resp.status().as_u16();
-    let text = resp.text().await.map_err(|e| e.to_string())?;
-    parse_response(status, &text).map(|e| tidy(e, context))
+            body["system"] = json!(format!(
+                "{SYSTEM}\n\nAnswer with only one JSON object, no other text, with exactly these keys: summary, name, name_reason, function_comment, comments (a list of objects with address and text), confidence (low, medium or high)."
+            ));
+            let mut b2 = body.clone();
+            if let Some(o) = b2.as_object_mut() {
+                o.remove("output_config");
+            }
+            answer = crate::providers::send(&client, r, &b2).await;
+        }
+        match answer.map_err(|(_, _, m)| m).and_then(|v| parse_response(200, &v.to_string())) {
+            Ok(e) => {
+                let mut e = tidy(e, context);
+                if e.model.is_empty() {
+                    e.model = r.provider.model.clone();
+                }
+                e.provider = r.provider.name.clone();
+                e.skipped = tried;
+                return Ok(e);
+            }
+            Err(m) => tried.push(m),
+        }
+    }
+    Err(format!("No agent could answer. {}", tried.join(" · ")))
 }
 
 #[cfg(test)]

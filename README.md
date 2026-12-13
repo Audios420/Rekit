@@ -127,7 +127,18 @@ The installer adds **rekit** to the Start menu: a desktop window over the same e
   everywhere, run the build check) and can't run commands of its own; build files
   (Makefile, .csproj...) can't be changed by it. The build check is the C compiler on each
   file (gcc or clang; on Windows install LLVM for clang), `dotnet build` for C#, Python's
-  compiler for .py files, or javac. The source folder you pick goes to Anthropic.
+  compiler for .py files, or javac. The source folder you pick goes to the agent doing the run.
+- **Several AI agents, with handoff** (Settings › AI › Agents): list the models rekit may use,
+  in order: Claude through your Anthropic key first, then any others (another Claude model,
+  OpenAI, OpenRouter or any OpenAI-compatible service, or a local Ollama / LM Studio model),
+  each with its own key, its own spend cap per run and, if rekit doesn't know it, its price.
+  Explain asks the next one when one doesn't answer. In Clean up / Make it build, when the
+  agent at work runs out (no credit, quota or rate limit, its own cap, an error), rekit
+  pauses, writes `HANDOFF.md` in the copy (what's done, the latest build check, what the agent
+  said, what's left) and the next agent carries on from there. If every agent runs out, the
+  run stops with the handoff saved and **Resume** continues it later. The estimate is shown
+  for each agent, the spend cap covers all of them together, and `AI_REPORT.md` lists what
+  each did and spent.
 
 - **First launch:** a short tour (four tips on Start, four more when you open your first
   file). Esc skips it; Help › Getting-started tour shows it again.
@@ -375,6 +386,16 @@ Claude Desktop, Cursor, Windsurf, Gemini CLI and Codex use the same command in t
 command with a time limit, and large outputs are cut so they fit the AI's context. Nothing is
 uploaded by rekit itself; the AI tool sends what it reads to its own service, as with any file
 you show it. Pass `--ghidra DIR` / `--ilspy PATH` so the AI can decompile.
+
+### From Claude, through your rekit website
+
+The web version (see [server/README.md](server/README.md)) is also a remote MCP server at
+`https://YOUR.DOMAIN/mcp`. Add it in Claude under **Settings › Connectors › Add custom
+connector**, approve it with rekit's password, and Claude can use your rekit server on your
+own Claude plan: rekit's tools above, plus recover and export as jobs, reading and editing the
+recovered source with the build check, and starting rekit's AI runs.
+[server/README.md › Use rekit from Claude](server/README.md#use-rekit-from-claude-custom-connector)
+has the steps.
 
 ## How it's built
 
