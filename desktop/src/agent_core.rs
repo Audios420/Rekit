@@ -7,6 +7,8 @@
 //! the build check is a fixed command rekit picks for the project (the C
 //! compiler on each file, `dotnet build`, Python's compile(), javac), and the
 //! build files themselves (Makefile, .csproj, ...) can't be changed by it.
+//! (The "claude-code" agent kind is the exception: it hands the task to the
+//! Claude Code CLI, which uses its own tools; see the section near the end.)
 //!
 //! The run works on a copy of the folder (NAME-ai-cleanup or NAME-ai-build
 //! next to it), so the original stays as it was. It ends with AI_REPORT.md in
@@ -1665,6 +1667,107 @@ pub async fn run(chain: &[Ready], skipped: &[String], src: &Path, opts: &AgentOp
             hand_off = Some(format!("reached its own {} cap ({} spent)", usd(prov.cap_usd), usd(own)));
         }
         let mut resp = Value::Null;
+        let mut cc_done = false;
+        if hand_off.is_none() && prov.kind == crate::providers::CLAUDE_CODE {
+            // Claude Code does the whole task with its own tools; rekit checks the build between rounds.
+            let first = messages[0]["content"].as_str().unwrap_or("").to_string();
+            let mut prompt = claude_code_prompt(&mode, builder.as_ref(), &first);
+            let before = file_stamps(&root);
+            let rounds = if mode == "build" && builder.is_some() { CC_BUILD_ROUNDS } else { 1 };
+            let mut session: Option<String> = None;
+            let mut failed: Option<String> = None;
+            let mut notional = 0.0;
+            ctl.line("Claude Code is working in the copy (on your Claude plan)…");
+            for round in 0..rounds {
+                if round > 0 {
+                    ctl.line(format!("rekit's build check still fails; asking Claude Code to keep going (round {} of {rounds})…", round + 1));
+                }
+                match claude_code_turn(&root, &prov.model, &effort, &prompt, session.as_deref(), ctl).await {
+                    Ok(t) => {
+                        let model = if t.model.is_empty() { prov.model.clone() } else { t.model.clone() };
+                        let zero = Price { input: 0.0, output: 0.0, cache_write: 0.0, cache_read: 0.0 };
+                        out.usage.add_priced(&model, &t.usage, zero);
+                        out.usage.requests += t.turns.saturating_sub(1);
+                        let n = |k: &str| t.usage[k].as_u64().unwrap_or(0);
+                        let ps = &mut out.usage.by_provider[pi];
+                        ps.requests += t.turns.max(1);
+                        ps.tokens += ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"].iter().map(|k| n(k)).sum::<u64>();
+                        (ctl.event)(Event::Usage { usage: out.usage.clone() });
+                        notional += t.cost_usd;
+                        if t.session.is_some() {
+                            session = t.session.clone();
+                        }
+                        if t.is_error {
+                            failed = Some(format!("{} stopped: {}", prov.name, t.text.trim().chars().take(400).collect::<String>()));
+                            break;
+                        }
+                        if !t.text.trim().is_empty() {
+                            out.summary = t.text.trim().to_string();
+                            notes.push(t.text.trim().chars().take(800).collect());
+                            if notes.len() > 12 {
+                                notes.remove(0);
+                            }
+                        }
+                    }
+                    Err(e) if e == "stopped" => {
+                        out.stopped = "cancelled".into();
+                        break;
+                    }
+                    Err(e) => {
+                        failed = Some(format!("{} {e}", prov.name));
+                        break;
+                    }
+                }
+                if round + 1 >= rounds || (ctl.cancelled)() {
+                    break;
+                }
+                let Some(b) = &builder else { break };
+                ctl.line("Running rekit's build check…");
+                match build_now(root.clone(), b.clone()).await {
+                    Ok(r) => {
+                        ctl.line(format!("Build check: {}", r.summary));
+                        last_build = Some(format!("{}\n{}", r.summary, cut_text(&r.details, 6_000)));
+                        if r.ok {
+                            break;
+                        }
+                        prompt = format!(
+                            "rekit ran its build check after your changes: {}\n\n{}\n\nKeep fixing what still fails, as the task says. If what's left can't be fixed in the source, stop and say why. End with the summary for the person, covering all your work in this run.",
+                            r.summary,
+                            cut_text(&r.details, 20_000)
+                        );
+                    }
+                    Err(e) if e == "stopped" => break,
+                    Err(e) => {
+                        ctl.line(format!("The build check didn't run: {e}"));
+                        break;
+                    }
+                }
+            }
+            for f in changed_files(&before, &root) {
+                changes.files.insert(f);
+            }
+            if notional > 0.0 {
+                ctl.line(format!("Claude Code reports about {} at API prices; on a Claude plan it counts toward the plan's usage limits instead.", usd(notional)));
+            }
+            if out.stopped == "cancelled" {
+                break;
+            }
+            match failed {
+                Some(e) if pi + 1 < chain.len() => hand_off = Some(e),
+                Some(e) => {
+                    ctl.line(format!("Error: {e}"));
+                    out.stopped = if chain.len() > 1 { "exhausted".into() } else { "error".into() };
+                    out.usage.by_provider[pi].note = e.clone();
+                    out.error = Some(e);
+                    break;
+                }
+                None => cc_done = true,
+            }
+        }
+        if cc_done {
+            out.usage.by_provider[pi].state = "done".into();
+            break;
+        }
         if hand_off.is_none() {
             if turns >= MAX_TURNS {
                 out.stopped = "turns".into();
@@ -1963,6 +2066,313 @@ pub fn source_tool_defs() -> Value {
     tools("cleanup", true)
 }
 
+// ------------------------------------------------------------ Claude Code as an agent
+//
+// The "claude-code" agent kind hands the whole task to the Claude Code CLI on
+// this machine (`claude -p`), signed in to the person's own Claude plan. It
+// works in the copy with its own tools: it reads and edits files there and may
+// run the compilers and a few read-only commands (the list is below); any other
+// command is refused, since `-p` never asks. rekit still runs its own build
+// check before and after, and in Make it build gives Claude Code the failures
+// back for a few more rounds.
+
+/// Rounds of "rekit's build check still fails, keep going" in Make it build.
+const CC_BUILD_ROUNDS: usize = 4;
+/// The longest one Claude Code turn may take.
+const CC_TURN_LIMIT: Duration = Duration::from_secs(4 * 3600);
+
+/// Commands Claude Code may run in the copy. Edits are limited to the copy by
+/// its own rules (acceptEdits only covers the working folder).
+const CC_ALLOWED: &[&str] = &[
+    "Read", "Edit", "Write", "MultiEdit", "Glob", "Grep", "LS", "TodoWrite",
+    "Bash(gcc *)", "Bash(g++ *)", "Bash(cc *)", "Bash(c++ *)", "Bash(clang *)", "Bash(clang++ *)",
+    "Bash(make *)", "Bash(make)", "Bash(cmake *)", "Bash(dotnet build *)", "Bash(dotnet build)", "Bash(javac *)",
+    "Bash(python3 -m py_compile *)", "Bash(python -m py_compile *)",
+    "Bash(ls *)", "Bash(ls)", "Bash(wc *)", "Bash(head *)", "Bash(tail *)", "Bash(grep *)", "Bash(find *)", "Bash(file *)", "Bash(diff *)",
+];
+
+const CC_TOOLS_OLD: &str = "You work through tools on a copy of the recovered project, so the original folder is safe. You can't run commands; the only thing you can run is the build check, when it's offered. Build files (Makefile, CMakeLists.txt, *.mk, *.csproj, *.sln and the like) can't be changed: fix the code, and mention any build setting that should change in your final summary.";
+const CC_TOOLS_NEW: &str = "You are Claude Code, started by rekit in a copy of the recovered project (your working folder), so the original folder is safe. Use your own tools to read and edit files there. You may run the compilers (gcc, g++, clang, make, cmake, dotnet build, javac, python3 -m py_compile) and read-only commands (ls, grep, find, head, tail, wc, diff); other commands are refused. Don't change build files (Makefile, CMakeLists.txt, *.mk, *.csproj, *.sln and the like): fix the code, and mention any build setting that should change in your final summary. rekit runs its own build check after you finish and tells you if it still fails.";
+
+/// The Claude Code program: REKIT_CLAUDE_CODE, or `claude` on PATH.
+pub fn claude_code_bin() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("REKIT_CLAUDE_CODE") {
+        let p = PathBuf::from(v.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    which("claude")
+}
+
+/// The task, as Claude Code is told it.
+fn claude_code_prompt(mode: &str, builder: Option<&Builder>, first: &str) -> String {
+    let sys = system_prompt(mode).replace(CC_TOOLS_OLD, CC_TOOLS_NEW).replace(
+        "The run has a spend cap. rekit tells you how much of it is used as you go; when it says to wrap up, stop making changes and write your summary.",
+        "This runs on the person's Claude plan, so work efficiently: don't re-read files you've already read.",
+    );
+    let build = match builder {
+        Some(b) => format!("rekit's build check for this project: {}. Run the matching compiler yourself to check your work as you go.", b.label),
+        None => "There's no build check for this project.".to_string(),
+    };
+    format!("{sys}\n\n{build}\n\n---\n\n{first}")
+}
+
+/// What one line of `claude -p --output-format stream-json` says.
+#[derive(Debug, Default, PartialEq)]
+struct CcLine {
+    /// Lines for the run's log.
+    log: Vec<String>,
+    /// Set on the final `result` line.
+    result: Option<CcResult>,
+    session: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Clone)]
+struct CcResult {
+    text: String,
+    is_error: bool,
+    cost_usd: f64,
+    turns: u64,
+    usage: Value,
+    model: String,
+    session: Option<String>,
+}
+
+fn cc_short_path(root: &Path, p: &str) -> String {
+    Path::new(p).strip_prefix(root).map(rel_string).unwrap_or_else(|_| p.to_string())
+}
+
+fn parse_cc_line(root: &Path, line: &str) -> CcLine {
+    let mut out = CcLine::default();
+    let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+        let t = line.trim();
+        if !t.is_empty() {
+            out.log.push(format!("Claude Code: {}", t.chars().take(300).collect::<String>()));
+        }
+        return out;
+    };
+    out.session = v["session_id"].as_str().map(str::to_string);
+    match v["type"].as_str().unwrap_or("") {
+        "assistant" => {
+            for b in v["message"]["content"].as_array().into_iter().flatten() {
+                match b["type"].as_str().unwrap_or("") {
+                    "text" => {
+                        let t = b["text"].as_str().unwrap_or("").trim();
+                        if !t.is_empty() {
+                            out.log.push(format!("Claude: {}", t.chars().take(300).collect::<String>()));
+                        }
+                    }
+                    "tool_use" => {
+                        let name = b["name"].as_str().unwrap_or("tool");
+                        let i = &b["input"];
+                        let what = match name {
+                            "Bash" => i["command"].as_str().map(|c| c.chars().take(160).collect::<String>()),
+                            "Grep" | "Glob" => i["pattern"].as_str().map(str::to_string),
+                            _ => i["file_path"].as_str().or(i["path"].as_str()).map(|p| cc_short_path(root, p)),
+                        };
+                        out.log.push(match what {
+                            Some(w) if !w.is_empty() => format!("{name}: {w}"),
+                            _ => name.to_string(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "result" => {
+            let model = v["modelUsage"].as_object().and_then(|m| m.keys().next().cloned()).unwrap_or_default();
+            out.result = Some(CcResult {
+                text: v["result"].as_str().unwrap_or("").to_string(),
+                is_error: v["is_error"].as_bool().unwrap_or(false) || v["subtype"].as_str().is_some_and(|s| s.starts_with("error")),
+                cost_usd: v["total_cost_usd"].as_f64().unwrap_or(0.0),
+                turns: v["num_turns"].as_u64().unwrap_or(0),
+                usage: v["usage"].clone(),
+                model,
+                session: out.session.clone(),
+            });
+        }
+        _ => {}
+    }
+    out
+}
+
+fn cc_command(bin: &Path, root: &Path, model: &str, effort: &str) -> Command {
+    let mut c = Command::new(bin);
+    c.args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"]);
+    c.arg("--allowedTools").arg(CC_ALLOWED.join(","));
+    c.args(["--disallowedTools", "WebFetch,WebSearch"]);
+    if !model.is_empty() {
+        c.args(["--model", model]);
+    }
+    c.args(["--effort", effort_of(effort)]);
+    c.current_dir(root);
+    // Its own sign-in (the Claude plan), never rekit's API key.
+    c.env_remove("ANTHROPIC_API_KEY").env("DISABLE_AUTOUPDATER", "1").env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+    c
+}
+
+/// One `claude -p` turn (a new session, or `resume` an earlier one), with its
+/// progress sent to the run's log as it comes. Err("stopped") when Stop was pressed.
+async fn claude_code_turn(root: &Path, model: &str, effort: &str, prompt: &str, resume: Option<&str>, ctl: &Control<'_>) -> Result<CcResult, String> {
+    let bin = claude_code_bin().ok_or("Claude Code isn't installed here (no `claude` on PATH)")?;
+    let mut cmd = cc_command(&bin, root, model, effort);
+    if let Some(s) = resume {
+        cmd.args(["--resume", s]);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("could not start Claude Code: {e}"))?;
+    if let Some(mut si) = child.stdin.take() {
+        let text = prompt.to_string();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = si.write_all(text.as_bytes());
+        });
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let so = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        use std::io::BufRead;
+        if let Some(s) = so {
+            for l in std::io::BufReader::new(s).lines().map_while(Result::ok) {
+                if tx.send(l).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let se = child.stderr.take();
+    let err_reader = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        if let Some(s) = se {
+            use std::io::Read;
+            let _ = s.take(64_000).read_to_end(&mut v);
+        }
+        String::from_utf8_lossy(&v).into_owned()
+    });
+    let t0 = Instant::now();
+    let mut result: Option<CcResult> = None;
+    let mut session: Option<String> = None;
+    let mut stopped = false;
+    loop {
+        let mut done = false;
+        loop {
+            match rx.try_recv() {
+                Ok(l) => {
+                    let p = parse_cc_line(root, &l);
+                    for s in p.log {
+                        ctl.line(s);
+                    }
+                    if p.session.is_some() {
+                        session = p.session;
+                    }
+                    if p.result.is_some() {
+                        result = p.result;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if done {
+            break;
+        }
+        if (ctl.cancelled)() || t0.elapsed() > CC_TURN_LIMIT {
+            stopped = (ctl.cancelled)();
+            kill(&mut child);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let _ = reader.join();
+    let status = child.wait().ok();
+    let stderr = err_reader.join().unwrap_or_default();
+    if stopped {
+        return Err("stopped".into());
+    }
+    match result {
+        Some(mut r) => {
+            if r.session.is_none() {
+                r.session = session;
+            }
+            Ok(r)
+        }
+        None => {
+            let why = stderr.trim().lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ");
+            Err(format!(
+                "Claude Code stopped without an answer ({}){}",
+                status.and_then(|s| s.code()).map_or("killed".to_string(), |c| format!("exit {c}")),
+                if why.is_empty() { String::new() } else { format!(": {}", why.chars().take(400).collect::<String>()) }
+            ))
+        }
+    }
+}
+
+/// Size and time of every file in the copy, to tell afterwards which ones Claude Code changed.
+fn file_stamps(root: &Path) -> std::collections::HashMap<String, (u64, Option<std::time::SystemTime>)> {
+    walk(root)
+        .into_iter()
+        .map(|f| {
+            let t = std::fs::metadata(root.join(&f.rel)).and_then(|m| m.modified()).ok();
+            (f.rel, (f.size, t))
+        })
+        .collect()
+}
+
+fn changed_files(before: &std::collections::HashMap<String, (u64, Option<std::time::SystemTime>)>, root: &Path) -> Vec<String> {
+    let after = file_stamps(root);
+    let mut out: Vec<String> = after.iter().filter(|(k, v)| before.get(*k) != Some(*v)).map(|(k, _)| k.clone()).collect();
+    out.extend(before.keys().filter(|k| !after.contains_key(*k)).cloned());
+    out.retain(|f| f != "AI_REPORT.md" && f != HANDOFF_MD);
+    out.sort();
+    out
+}
+
+/// Settings › AI › Test for a Claude Code agent: a one-line question.
+pub async fn claude_code_test(p: &crate::providers::Provider) -> Result<Value, String> {
+    let bin = claude_code_bin().ok_or("Claude Code isn't installed here (no `claude` on PATH)")?;
+    let dir = std::env::temp_dir().join(format!("rekit-cc-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let model = p.model.clone();
+    let t0 = Instant::now();
+    let d2 = dir.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        let mut c = Command::new(&bin);
+        c.args(["-p", "Say OK and the name of your model, in a few words.", "--output-format", "json", "--max-turns", "1", "--tools", ""]);
+        if !model.is_empty() {
+            c.args(["--model", &model]);
+        }
+        c.current_dir(&d2).env_remove("ANTHROPIC_API_KEY").env("DISABLE_AUTOUPDATER", "1");
+        run_limited(c, None, Duration::from_secs(120), &|| false)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(&dir);
+    let (_, text) = r?;
+    let v = text.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().filter(|v| v["type"] == "result"));
+    match v {
+        Some(v) if !v["is_error"].as_bool().unwrap_or(false) => {
+            let model = v["modelUsage"].as_object().and_then(|m| m.keys().next().cloned()).unwrap_or(p.model.clone());
+            Ok(json!({ "ok": true, "model": model, "text": v["result"].as_str().unwrap_or("").chars().take(200).collect::<String>(), "ms": t0.elapsed().as_millis() as u64 }))
+        }
+        Some(v) => Err(format!("Claude Code: {}", v["result"].as_str().unwrap_or("error").chars().take(300).collect::<String>())),
+        None => Err(format!("Claude Code didn't answer: {}", text.trim().chars().take(300).collect::<String>())),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1985,6 +2395,94 @@ pub(crate) mod tests {
         std::fs::create_dir_all(d.join("build")).unwrap();
         std::fs::write(d.join("build/junk.o"), "x").unwrap();
         d
+    }
+
+    #[test]
+    fn claude_code_is_told_about_its_own_tools() {
+        let p = claude_code_prompt("build", None, "Project: 2 source files");
+        assert!(p.contains("You are Claude Code, started by rekit") && !p.contains("You can't run commands"), "{p}");
+        assert!(!p.contains("spend cap") && p.ends_with("Project: 2 source files"));
+        assert!(system_prompt("cleanup").contains(CC_TOOLS_OLD), "COMMON changed: update CC_TOOLS_OLD");
+    }
+
+    #[test]
+    fn claude_code_stream_lines() {
+        let root = Path::new("/w/copy");
+        let a = parse_cc_line(root, r#"{"type":"assistant","session_id":"s1","message":{"content":[{"type":"text","text":"Looking at main."},{"type":"tool_use","name":"Edit","input":{"file_path":"/w/copy/src/main.c"}},{"type":"tool_use","name":"Bash","input":{"command":"gcc -c src/main.c"}}]}}"#);
+        assert_eq!(a.log, vec!["Claude: Looking at main.", "Edit: src/main.c", "Bash: gcc -c src/main.c"]);
+        assert_eq!(a.session.as_deref(), Some("s1"));
+        let r = parse_cc_line(root, r#"{"type":"result","subtype":"success","is_error":false,"result":"Done.","total_cost_usd":1.25,"num_turns":7,"session_id":"s1","usage":{"input_tokens":10,"output_tokens":20},"modelUsage":{"claude-opus-5-5":{}}}"#).result.unwrap();
+        assert_eq!((r.text.as_str(), r.is_error, r.turns, r.model.as_str()), ("Done.", false, 7, "claude-opus-5-5"));
+        assert!((r.cost_usd - 1.25).abs() < 1e-9);
+        let e = parse_cc_line(root, r#"{"type":"result","subtype":"success","is_error":true,"result":"Not logged in"}"#).result.unwrap();
+        assert!(e.is_error);
+        assert_eq!(parse_cc_line(root, "plain text").log, vec!["Claude Code: plain text"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn make_it_build_with_claude_code() {
+        if which("cc").is_none() && which("gcc").is_none() && which("clang").is_none() {
+            return;
+        }
+        let d = c_project("cc-run");
+        // A stand-in for `claude -p`: the first turn renames, the resumed one fixes the build.
+        let bin = d.parent().unwrap().join("fake-claude");
+        let log = d.parent().unwrap().join("fake-claude.log");
+        std::fs::write(
+            &bin,
+            format!(
+                r#"#!/bin/sh
+echo "$@" >> '{log}'
+cat > /dev/null
+case "$*" in
+  *--resume*)
+    sed -i 's/ + undefined_thing//' src/00402000_main.c
+    echo '{{"type":"assistant","session_id":"s1","message":{{"content":[{{"type":"tool_use","name":"Edit","input":{{"file_path":"'"$PWD"'/src/00402000_main.c"}}}}]}}}}'
+    echo '{{"type":"result","subtype":"success","is_error":false,"result":"Fixed main; it builds.","total_cost_usd":0.5,"num_turns":3,"session_id":"s1","usage":{{"input_tokens":5,"output_tokens":50}}}}'
+    ;;
+  *)
+    sed -i 's/FUN_00401000/lose_life/g' src/*.c include/functions.h
+    echo '{{"type":"result","subtype":"success","is_error":false,"result":"Renamed the life counter.","total_cost_usd":1.0,"num_turns":4,"session_id":"s1","usage":{{"input_tokens":10,"output_tokens":100}}}}'
+    ;;
+esac
+"#,
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("REKIT_CLAUDE_CODE", &bin);
+        let p = crate::providers::Provider {
+            id: "cc".into(), name: "Claude Code".into(), kind: crate::providers::CLAUDE_CODE.into(), base_url: String::new(),
+            model: "claude-opus-5-5".into(), enabled: true, cap_usd: 0.0, price_in: 0.0, price_out: 0.0,
+        };
+        let (chain, skipped) = crate::providers::chain(&[p], &|_| None, "");
+        assert_eq!((chain.len(), skipped.len()), (1, 0));
+        let lines = Mutex::new(Vec::<String>::new());
+        let no = || false;
+        let ev = |e: Event| {
+            if let Event::Line { text } = e {
+                lines.lock().unwrap().push(text);
+            }
+        };
+        let ctl = Control { cancelled: &no, event: &ev };
+        let opts = AgentOptions { mode: "build".into(), effort: "high".into(), cap_usd: 1.0, ..Default::default() };
+        let o = run(&chain, &[], &d, &opts, &ctl).await.unwrap();
+        std::env::remove_var("REKIT_CLAUDE_CODE");
+        let lines = lines.into_inner().unwrap();
+        assert_eq!(o.stopped, "done", "{lines:?}");
+        assert_eq!(o.summary, "Fixed main; it builds.");
+        assert_eq!(o.usage.cost_usd, 0.0, "on the Claude plan, not dollars");
+        assert!(o.build_after.as_ref().is_some_and(|b| b.ok), "{:?}", o.build_after);
+        assert_eq!(o.files_changed, 3);
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert!(args.contains("-p --output-format stream-json") && args.contains("--permission-mode acceptEdits") && args.contains("--effort high"), "{args}");
+        assert!(args.lines().nth(1).unwrap().contains("--resume s1"), "{args}");
+        assert!(lines.iter().any(|l| l == "Edit: src/00402000_main.c"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("about $1.50 at API prices")), "{lines:?}");
+        assert!(std::fs::read_to_string(d.join("src/00402000_main.c")).unwrap().contains("undefined_thing"), "the original is untouched");
     }
 
     #[test]

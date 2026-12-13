@@ -21,6 +21,32 @@ and HTTPS.
   (React Native Hermes bundles). Full Ghidra isn't included (it's
   over 1 GB); the built-in decompiler covers native code without it.
 
+## The quick way: one paste (works from a phone)
+
+On a fresh **Ubuntu 24.04** VPS (a KVM plan with at least 2 GB of memory), open the
+server's terminal as root. On Hostinger that's **hPanel › VPS › Manage › Browser
+terminal**, which works on a phone. Point your domain at the server first (step 2
+below; in Cloudflare, set the record to **DNS only**, the grey cloud), then paste,
+with your domain:
+
+```
+curl -fsSL https://raw.githubusercontent.com/Audios420/Rekit/main/server/vps-setup.sh | bash -s -- --domain rekit.yourdomain.com
+```
+
+It updates Ubuntu, turns on the firewall (SSH, 80, 443), waits for the domain to
+reach the server, then runs `deploy.sh`: Docker, HTTPS, nightly updates, and a random
+password it shows at the end (`rekit-password` shows it again). It also installs
+Claude Code on the server. Then, in the same terminal:
+
+1. `claude` signs in Claude Code for you (open the link it prints, sign in, paste the
+   code back).
+2. `rekit-claude-login` signs in Rekit's own **Claude Code** agent the same way.
+3. In the site: **Settings › AI › Agents › Add agent › Claude Code**, move it to the
+   top, press **Test**. Clean up and Make it build now run on your Claude plan, with
+   no API key.
+
+The steps below do the same by hand.
+
 ## Set it up (about 30 minutes)
 
 You need a domain name (or a subdomain of one you own) and a credit card for
@@ -164,6 +190,22 @@ A local model on the server itself is reached from the rekit container at
 `http://host.docker.internal:11434/v1` (Ollama); add
 `extra_hosts: ["host.docker.internal:host-gateway"]` to the rekit service in
 `docker-compose.override.yml`.
+
+### Claude Code on your Claude plan
+
+The **Claude Code** agent runs the Claude Code CLI inside the Rekit container
+(`claude -p`), signed in to your own Claude account, so Clean up and Make it build use
+your plan's usage instead of an API key. Sign it in once with
+`sudo server/claude-login.sh` (`status` and `logout` work too); the sign-in is kept in
+the data volume, so it survives updates. In the agent dialog its cost shows as $0; the
+run's log says roughly what the same work would cost at API prices.
+
+It works differently from the API agents: Claude Code uses its own tools in the copy.
+It can edit files there and run the compilers (gcc, clang, make, cmake, dotnet build,
+javac, `python3 -m py_compile`) and a few read-only commands; anything else is refused.
+rekit still runs its own build check before and after, and in Make it build hands the
+remaining errors back to Claude Code for up to 4 rounds. If Claude Code stops (not
+signed in, the plan's usage limit), rekit hands off to the next agent as usual.
 
 ## Updates
 

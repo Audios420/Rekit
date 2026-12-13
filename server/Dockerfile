@@ -48,7 +48,10 @@ RUN dotnet tool install --tool-path /opt/ilspy ilspycmd --version "$ILSPYCMD_VER
 
 # ---------------------------------------------------------------- what runs
 # Microsoft's .NET SDK image (Ubuntu 24.04): ilspycmd runs on it, and Make it
-# build with Claude runs `dotnet build` on recovered C# projects.
+# build with Claude runs `dotnet build` on recovered C# projects. Claude Code
+# (/usr/local/bin/claude) is the "Claude Code" agent in Settings > AI > Agents:
+# sign it in once with server/claude-login.sh; its sign-in lives in the data
+# volume (/data/secrets/claude-code), so it survives updates.
 FROM mcr.microsoft.com/dotnet/sdk:8.0-noble
 ARG VINEFLOWER_VERSION
 ARG JADX_VERSION
@@ -57,9 +60,13 @@ ARG HERMES_DEC_VERSION
 RUN apt-get update && apt-get install -y --no-install-recommends \
       openjdk-17-jdk-headless upx-ucl ca-certificates tini python3 python3-venv unzip \
       gcc g++ libc6-dev \
-      innoextract 7zip \
+      innoextract 7zip curl \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv /opt/hermes-dec && /opt/hermes-dec/bin/pip install --no-cache-dir "hermes-dec==${HERMES_DEC_VERSION}" \
+ && { { curl -fsSL https://claude.ai/install.sh | bash \
+      && install -m 755 "$(readlink -f /root/.local/bin/claude)" /usr/local/bin/claude; } \
+    || echo "WARNING: Claude Code could not be installed; the Claude Code agent won't be offered"; } \
+ && rm -rf /root/.local/share/claude /root/.local/bin/claude /root/.claude /root/.claude.json /root/.cache \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin rekit \
  && mkdir -p /data && chown rekit:rekit /data
 COPY --from=build /out/ /opt/rekit/
@@ -82,7 +89,9 @@ ENV PATH="/opt/rekit:/opt/ilspy:${PATH}" \
     REKIT_HERMES_DECOMPILER=/opt/hermes-dec/bin/hbc-decompiler \
     REKIT_DATA=/data \
     REKIT_BIND=0.0.0.0:8080 \
-    REKIT_TRUST_PROXY=1
+    REKIT_TRUST_PROXY=1 \
+    CLAUDE_CONFIG_DIR=/data/secrets/claude-code \
+    DISABLE_AUTOUPDATER=1
 USER rekit
 WORKDIR /data
 VOLUME /data

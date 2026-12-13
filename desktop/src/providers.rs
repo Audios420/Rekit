@@ -26,13 +26,17 @@ use serde_json::{json, Value};
 /// agents existed keep working as the first agent.
 pub const DEFAULT_ID: &str = "anthropic";
 pub const MAX_PROVIDERS: usize = 12;
+/// The Claude Code command-line tool on this machine, signed in to your own
+/// Claude plan: it runs Clean up / Make it build with its own tools, no API key.
+pub const CLAUDE_CODE: &str = "claude-code";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Provider {
     /// Stable id: letters, digits, - and _. Keys are stored under it.
     pub id: String,
     pub name: String,
-    /// "anthropic" or "openai" (any OpenAI-compatible chat completions endpoint).
+    /// "anthropic", "openai" (any OpenAI-compatible chat completions endpoint)
+    /// or "claude-code" (the Claude Code CLI on this machine, on your Claude plan).
     pub kind: String,
     /// Empty: Anthropic's API, or https://api.openai.com/v1.
     #[serde(default)]
@@ -110,8 +114,12 @@ pub fn validate(list: Vec<Provider>) -> Result<Vec<Provider>, String> {
         if p.name.is_empty() {
             p.name = p.model.clone();
         }
-        if p.kind != "anthropic" && p.kind != "openai" {
-            return Err(format!("{}: the kind must be anthropic or openai", p.name));
+        if p.kind != "anthropic" && p.kind != "openai" && p.kind != CLAUDE_CODE {
+            return Err(format!("{}: the kind must be anthropic, openai or claude-code", p.name));
+        }
+        if p.kind == CLAUDE_CODE {
+            // Claude Code has its own sign-in and needs no address.
+            p.base_url.clear();
         }
         p.model = p.model.trim().to_string();
         if p.model.is_empty() || p.model.len() > 200 || p.model.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -146,6 +154,10 @@ pub fn is_local(p: &Provider) -> bool {
 /// for Claude models, else free for a local server. `known` is false when it's
 /// a guess (then the spend cap can't really hold it).
 pub fn price_of(p: &Provider, model: &str, prompt_tokens: u64) -> (Price, bool) {
+    if p.kind == CLAUDE_CODE {
+        // Counts toward the Claude plan's usage limits, not dollars.
+        return (Price { input: 0.0, output: 0.0, cache_write: 0.0, cache_read: 0.0 }, true);
+    }
     if p.price_in > 0.0 || p.price_out > 0.0 {
         let cache_read = if p.kind == "anthropic" { p.price_in * 0.1 } else { p.price_in * 0.5 };
         let cache_write = if p.kind == "anthropic" { p.price_in * 1.25 } else { p.price_in };
@@ -204,6 +216,14 @@ pub fn chain(list: &[Provider], key_for: &dyn Fn(&str) -> Option<String>, start:
     }
     for p in order {
         if !p.enabled {
+            continue;
+        }
+        if p.kind == CLAUDE_CODE {
+            if crate::agent_core::claude_code_bin().is_none() {
+                skipped.push(format!("{}: Claude Code isn't installed here", p.name));
+                continue;
+            }
+            ready.push(Ready { provider: p.clone(), key: None });
             continue;
         }
         let key = key_for(&p.id).filter(|k| !k.trim().is_empty());
@@ -437,6 +457,9 @@ pub fn temporary(status: u16) -> bool {
 
 /// A tiny request, to check an agent's address, key and model from Settings.
 pub async fn test(r: &Ready) -> Result<Value, String> {
+    if r.provider.kind == CLAUDE_CODE {
+        return crate::agent_core::claude_code_test(&r.provider).await;
+    }
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
     let body = json!({
         "model": r.provider.model, "max_tokens": 200,

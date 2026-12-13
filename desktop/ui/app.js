@@ -1164,7 +1164,7 @@ async function loadAgents() {
   try { G.agents = await invoke('providers_get'); } catch { G.agents = []; }
   return G.agents;
 }
-const agentReady = (a) => a.enabled && (a.has_key || a.local || (a.kind === 'openai' && !!a.base_url));
+const agentReady = (a) => a.enabled && (a.kind === 'claude-code' || a.has_key || a.local || (a.kind === 'openai' && !!a.base_url));
 const agentName = (id) => G.agents.find((a) => a.id === id)?.name || id;
 
 if (T?.event?.listen) {
@@ -1533,6 +1533,7 @@ function openSettings() {
 // The agents are saved by the Rust side (keys in the credential store, or on
 // the server); the page only ever sees whether each has a key and its last 4.
 const AGENT_PRESETS = {
+  claudecode: { name: 'Claude Code', kind: 'claude-code', base_url: '', model: 'claude-opus-5-5' },
   claude: { name: 'Claude Sonnet 5.5', kind: 'anthropic', base_url: '', model: 'claude-sonnet-5-5' },
   openai: { name: 'OpenAI', kind: 'openai', base_url: 'https://api.openai.com/v1', model: '' },
   openrouter: { name: 'OpenRouter', kind: 'openai', base_url: 'https://openrouter.ai/api/v1', model: '' },
@@ -1572,6 +1573,7 @@ async function saveAgents(quiet) {
 }
 
 function agentKeyNote(a) {
+  if (a.kind === 'claude-code') return 'uses Claude Code\'s own sign-in (your Claude plan): run <code>claude</code> once to sign in. Press Test to check';
   if (a.kind === 'openai' && a.local) return a.has_key ? `key …${esc(a.key_hint)} saved` : 'local: no key needed';
   if (a.key_source === 'environment') return `using ANTHROPIC_API_KEY (…${esc(a.key_hint)})`;
   return a.has_key ? `key …${esc(a.key_hint)} saved` : '<span class="warn">no key yet</span>';
@@ -1584,6 +1586,7 @@ function renderAgentSettings() {
   box.innerHTML = SA.list.map((a, i) => {
     const st = SA.status[a.id] || '';
     const isClaude = a.kind === 'anthropic';
+    const isCC = a.kind === 'claude-code';
     return `<div class="agent-row ${a.enabled ? '' : 'off'}" data-agent="${i}">
       <span class="agent-ord">${i + 1}</span>
       <div class="agent-fields">
@@ -1591,23 +1594,24 @@ function renderAgentSettings() {
           <input data-f="name" value="${esc(a.name)}" placeholder="Name" spellcheck="false" aria-label="Name">
           <select data-f="kind" class="select" aria-label="Kind">
             <option value="anthropic" ${isClaude ? 'selected' : ''}>Anthropic API</option>
-            <option value="openai" ${isClaude ? '' : 'selected'}>OpenAI-compatible</option>
+            <option value="openai" ${a.kind === 'openai' ? 'selected' : ''}>OpenAI-compatible</option>
+            <option value="claude-code" ${isCC ? 'selected' : ''}>Claude Code (your Claude plan)</option>
           </select>
           <label class="check"><input type="checkbox" data-f="enabled" ${a.enabled ? 'checked' : ''}> On</label>
         </div>
         <div class="row2">
-          <input data-f="model" class="mono" value="${esc(a.model)}" placeholder="${isClaude ? 'claude-opus-5-5' : 'model name, as the service calls it'}" spellcheck="false" aria-label="Model" list="agent-models">
-          <input data-f="base_url" class="mono" value="${esc(a.base_url || '')}" placeholder="${isClaude ? "Anthropic's API (or a compatible gateway's address)" : 'https://…/v1'}" spellcheck="false" aria-label="Address">
+          <input data-f="model" class="mono" value="${esc(a.model)}" placeholder="${isClaude || isCC ? 'claude-opus-5-5' : 'model name, as the service calls it'}" spellcheck="false" aria-label="Model" list="agent-models">
+          <input data-f="base_url" class="mono" value="${esc(a.base_url || '')}" placeholder="${isClaude ? "Anthropic's API (or a compatible gateway's address)" : 'https://…/v1'}" spellcheck="false" aria-label="Address" ${isCC ? 'hidden' : ''}>
         </div>
-        <div class="row2 agent-money">
+        <div class="row2 agent-money" ${isCC ? 'hidden' : ''}>
           <label class="field">Own cap per run ($, 0 = none)<input data-f="cap_usd" class="mono" type="number" min="0" step="0.5" value="${a.cap_usd || 0}"></label>
           <label class="field">Price in, $/M tokens${isClaude ? ' (blank: list price)' : ''}<input data-f="price_in" class="mono" type="number" min="0" step="0.01" value="${a.price_in || ''}"></label>
           <label class="field">Price out, $/M tokens<input data-f="price_out" class="mono" type="number" min="0" step="0.01" value="${a.price_out || ''}"></label>
         </div>
         <div class="row2 agent-key">
-          <input type="password" data-key class="mono" placeholder="${a.has_key ? `API key (…${esc(a.key_hint || '')} saved; paste to replace)` : 'API key'}" autocomplete="off" spellcheck="false" aria-label="API key">
-          <button class="secondary" data-act-agent="key">Save key</button>
-          <button class="secondary" data-act-agent="clear" ${a.has_key && a.key_source !== 'environment' ? '' : 'disabled'}>Remove key</button>
+          <input type="password" data-key ${isCC ? 'hidden' : ''} class="mono" placeholder="${a.has_key ? `API key (…${esc(a.key_hint || '')} saved; paste to replace)` : 'API key'}" autocomplete="off" spellcheck="false" aria-label="API key">
+          <button class="secondary" data-act-agent="key" ${isCC ? 'hidden' : ''}>Save key</button>
+          <button class="secondary" data-act-agent="clear" ${a.has_key && a.key_source !== 'environment' ? '' : 'disabled'} ${isCC ? 'hidden' : ''}>Remove key</button>
           <button class="secondary" data-act-agent="test">Test</button>
         </div>
         <span class="small muted agent-status">${agentKeyNote(a)}${st ? ` · ${st}` : ''}</span>
